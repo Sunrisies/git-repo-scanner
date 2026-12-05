@@ -1,0 +1,8 @@
+/target
+
+# 扫描结果输出
+/repos-*.json
+/repos.json
+
+# 调试输出
+debug_out.txt
