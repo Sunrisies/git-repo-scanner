@@ -325,6 +325,19 @@ fn git_dir_of(repo: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 判断 .git/HEAD 是否是一个合法的 git HEAD：
+/// - "ref: xxx"（符号引用，通常是分支）→ 合法
+/// - 40 位十六进制 commit hash（真正的 detached HEAD）→ 合法
+/// - 文件缺失 / 内容为空 / 其它乱七八糟的内容 → 非法（空 .git / 损坏仓库）
+fn head_is_valid(git_dir: &Path) -> bool {
+    let head = match fs::read_to_string(git_dir.join("HEAD")) {
+        Ok(h) => h.trim().to_string(),
+        Err(_) => return false,
+    };
+    head.starts_with("ref: ")
+        || (head.len() == 40 && head.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// 从 .git/HEAD 读当前分支名（纯文件，0 次 git 启动）。
 /// HEAD = "ref: refs/heads/main" → Some("main")；若为 commit hash → detached → None
 fn branch_from_head(git_dir: &Path) -> Option<String> {
@@ -502,6 +515,10 @@ fn read_repo_info(
             return (None, None, BranchStatus::Invalid, None);
         }
     };
+    // .git 目录存在但 HEAD 缺失/内容非法（空 .git / 损坏仓库），不能伪装成 detached
+    if !head_is_valid(&git_dir) {
+        return (None, None, BranchStatus::Invalid, None);
+    }
     let branch = branch_from_head(&git_dir);
     let remote = remote_url_from_config(&git_dir);
 
@@ -554,6 +571,14 @@ fn normalize_addr(a: &str) -> String {
         s = stripped.to_string();
     }
     s
+}
+
+/// 分支列的显示：异常仓库不显示 <detached>（容易误导），改显示 <异常>
+fn branch_label(branch: &Option<String>, status: &BranchStatus) -> String {
+    if *status == BranchStatus::Invalid {
+        return "<异常>".into();
+    }
+    branch.clone().unwrap_or_else(|| "<detached>".into())
 }
 
 /// 判断工作区是否有改动（含未跟踪文件）。用 `git status --porcelain`，非空即有改动。
@@ -622,7 +647,7 @@ fn find_by_address(addr: &str, roots: &[String]) -> io::Result<()> {
     }
 
     for (dir, branch, status, dirty) in &matched {
-        let branch_s = branch.clone().unwrap_or_else(|| "<detached>".into());
+        let branch_s = branch_label(branch, status);
         let dirty_s = if *dirty { "有改动" } else { "干净" };
         // Diff 列着色
         let diff = format!("{}{}{}", status.color_code(), status.label(), "\x1b[0m");
@@ -773,7 +798,7 @@ fn print_table(groups: &[RepoGroup]) {
     let mut dirty_w = display_width("本地改动");
     for g in groups {
         for r in &g.repos {
-            let b = r.branch.clone().unwrap_or_else(|| "<detached>".into());
+            let b = branch_label(&r.branch, &r.status);
             branch_w = branch_w.max(display_width(&b));
             diff_w = diff_w.max(display_width(&r.status.label()));
             dirty_w = dirty_w.max(display_width(&dirty_label(r.dirty)));
@@ -803,7 +828,7 @@ fn print_table(groups: &[RepoGroup]) {
             let is_last = i + 1 == n;
             let twig = if is_last { TREE_LAST } else { TREE_MID };
             let stem = if is_last { " " } else { CONT }; // 子行延续竖线
-            let branch = r.branch.clone().unwrap_or_else(|| "<detached>".into());
+            let branch = branch_label(&r.branch, &r.status);
 
             // 路径行
             println!("{twig} {}", r.path.display());
