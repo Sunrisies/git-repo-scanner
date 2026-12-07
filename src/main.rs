@@ -4,8 +4,12 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use std::{fs, io};
+
+/// 递归扫描时因权限/IO 错误跳过的目录数（每次运行开始清零）
+static SKIPPED_DIRS: AtomicUsize = AtomicUsize::new(0);
 
 /// 相对线上(origin/同名分支)的状态
 #[derive(Debug, Serialize, Clone, PartialEq)]
@@ -188,17 +192,22 @@ fn main() -> io::Result<()> {
     };
 
     let t0 = Instant::now();
-    // 多个根目录并行扫描（每个 find_repos 内部还会再并行递归）
-    let per_root: Vec<io::Result<Vec<PathBuf>>> = roots
+    SKIPPED_DIRS.store(0, Ordering::Relaxed);
+    // 多个根目录并行扫描（每个 find_repos 内部还会再并行递归，权限错误跳过）
+    let per_root: Vec<Vec<PathBuf>> = roots
         .par_iter()
         .map(|r| find_repos(Path::new(r), OsStr::new(".git")))
         .collect();
     let mut repos = Vec::new();
     for r in per_root {
-        repos.extend(r?);
+        repos.extend(r);
     }
     let scan_ms = t0.elapsed().as_millis();
     println!("找到 {} 个仓库", repos.len());
+    let skipped = SKIPPED_DIRS.load(Ordering::Relaxed);
+    if skipped > 0 {
+        println!("跳过 {} 个无法读取的目录（权限/IO 错误）", skipped);
+    }
     println!("目录扫描耗时 {} ms", scan_ms);
 
     // 2. 读取每个仓库的分支/remote/状态（纯文件优先），可选并发检查同步仓库的本地改动
@@ -240,13 +249,34 @@ fn main() -> io::Result<()> {
 
     Ok(())
 }
-pub fn find_repos(root: &Path, marker: &OsStr) -> io::Result<Vec<PathBuf>> {
+pub fn find_repos(root: &Path, marker: &OsStr) -> Vec<PathBuf> {
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(_) => {
+            SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        }
+    };
+
     let mut has_marker = false;
     let mut subdirs = Vec::new();
 
-    for res in fs::read_dir(root)? {
-        let entry = res?;
-        if entry.file_type()?.is_dir() {
+    for res in entries {
+        let entry = match res {
+            Ok(e) => e,
+            Err(_) => {
+                SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        };
+        let ft = match entry.file_type() {
+            Ok(f) => f,
+            Err(_) => {
+                SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+        };
+        if ft.is_dir() {
             if entry.file_name() == marker {
                 has_marker = true;
             } else {
@@ -257,20 +287,20 @@ pub fn find_repos(root: &Path, marker: &OsStr) -> io::Result<Vec<PathBuf>> {
 
     // 当前目录命中，保留它，不再向下
     if has_marker {
-        return Ok(vec![root.to_path_buf()]);
+        return vec![root.to_path_buf()];
     }
 
-    // 没命中才并行递归
-    let results: Vec<io::Result<Vec<PathBuf>>> = subdirs
+    // 没命中才并行递归（递归内部已吞掉错误，不再向外传播）
+    let results: Vec<Vec<PathBuf>> = subdirs
         .par_iter()
         .map(|sub| find_repos(sub, marker))
         .collect();
 
     let mut out = Vec::new();
     for r in results {
-        out.extend(r?);
+        out.extend(r);
     }
-    Ok(out)
+    out
 }
 
 /// 解析 .git 实际路径：普通仓库是目录；worktree/submodule 下 .git 是文件（gitdir: ...）。
@@ -551,14 +581,16 @@ fn find_by_address(addr: &str, roots: &[String]) -> io::Result<()> {
     }
 
     let needle = normalize_addr(addr);
-    let per_root: Vec<io::Result<Vec<PathBuf>>> = roots
+    SKIPPED_DIRS.store(0, Ordering::Relaxed);
+    let per_root: Vec<Vec<PathBuf>> = roots
         .par_iter()
         .map(|r| find_repos(Path::new(r), OsStr::new(".git")))
         .collect();
     let mut repos = Vec::new();
     for r in per_root {
-        repos.extend(r?);
+        repos.extend(r);
     }
+    let skipped = SKIPPED_DIRS.load(Ordering::Relaxed);
 
     // 并发收集：remote 匹配地址的仓库（dirty 检查一并并发，不串行）
     let matched: Vec<(PathBuf, Option<String>, BranchStatus, bool)> = repos
@@ -578,6 +610,9 @@ fn find_by_address(addr: &str, roots: &[String]) -> io::Result<()> {
 
     println!("仓库地址：{addr}");
     println!("扫描目录：{}", roots.join("  "));
+    if skipped > 0 {
+        println!("跳过 {} 个无法读取的目录（权限/IO 错误）", skipped);
+    }
     println!("本地副本：{} 个", matched.len());
     println!();
 
