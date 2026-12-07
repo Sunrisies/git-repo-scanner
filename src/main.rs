@@ -109,36 +109,34 @@ fn main() -> io::Result<()> {
             .filter(|a| !a.starts_with("--"))
             .collect();
         if positional.is_empty() {
-            eprintln!("用法：search --find <git地址> [扫描目录]（试试 --help）");
-            std::process::exit(2);
-        }
-        if positional.len() > 2 {
-            eprintln!("参数过多：search --find <git地址> [扫描目录]（试试 --help）");
+            eprintln!("用法：search --find <git地址> [扫描目录]...（试试 --help）");
             std::process::exit(2);
         }
         let addr = positional[0].clone();
-        let root = match positional.get(1) {
-            Some(r) => (*r).clone(),
-            None => default_root(),
+        let roots: Vec<String> = if positional.len() > 1 {
+            positional[1..].iter().map(|s| (*s).clone()).collect()
+        } else {
+            vec![default_root()]
         };
-        return find_by_address(&addr, &root);
+        return find_by_address(&addr, &roots);
     }
 
-    // 用法 2：search [--dirty] [扫描根目录]  默认见 default_root()
+    // 用法 2：search [--dirty] [--json <路径>] [扫描根目录]...
     //   --dirty：全量扫描时也对「✓ 同步」仓库检查本地未提交改动（慢，准确）
+    //   可传多个根目录（如 D:\project C:\），结果合并成一张表/一份 JSON
     let check_dirty = args.iter().any(|a| a == "--dirty");
 
     // 先把 --json <path> 从参数里摘出来，避免它的路径被当成扫描根目录
     let mut json_override: Option<String> = None;
-    let mut filtered: Vec<String> = Vec::with_capacity(args.len());
+    let mut roots: Vec<String> = Vec::with_capacity(args.len());
     let mut skip_next = false;
-    for a in &args {
+    for (i, a) in args.iter().enumerate() {
         if skip_next {
             skip_next = false;
             continue;
         }
         if a == "--json" {
-            match args.get(args.iter().position(|x| x == "--json").unwrap() + 1) {
+            match args.get(i + 1) {
                 Some(v) if !v.starts_with("--") => {
                     json_override = Some(v.clone());
                     skip_next = true;
@@ -150,41 +148,55 @@ fn main() -> io::Result<()> {
             }
             continue;
         }
-        filtered.push(a.clone());
+        if !a.starts_with("--") {
+            roots.push(a.clone());
+        }
     }
-
-    let root = filtered
-        .iter()
-        .find(|a| !a.starts_with("--"))
-        .cloned()
-        .unwrap_or_else(|| default_root());
-    let root_path = Path::new(&root);
-    if !root_path.is_dir() {
-        eprintln!("目录不存在：{root}（试试 --help）");
-        std::process::exit(2);
+    if roots.is_empty() {
+        roots.push(default_root());
     }
-    println!("扫描目录：{root}");
+    for r in &roots {
+        if !Path::new(r).is_dir() {
+            eprintln!("目录不存在：{r}（试试 --help）");
+            std::process::exit(2);
+        }
+    }
+    println!("扫描目录：{}", roots.join("  "));
     if check_dirty {
         println!("本地改动检查：开启（--dirty，精确但较慢）");
     } else {
         println!("本地改动检查：关闭（加 --dirty 可开启）");
     }
 
-    // 输出路径：--json <path> 优先，否则写入当前目录、文件名带目录名避免互相覆盖
+    // 输出路径：--json <path> 优先，否则当前目录 repos-<目录名>.json（多目录用 first__N 形式）
     let json_path = match json_override {
         Some(p) => p,
         None => {
-            let safe_name = root
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or("project");
-            format!("repos-{safe_name}.json")
+            let safe = |r: &str| {
+                let s = r.trim_end_matches(['/', '\\']);
+                let name = s.rsplit(['/', '\\']).next().unwrap_or("root");
+                if name.is_empty() { "root".into() } else { name.replace(':', "") }
+            };
+            let base = safe(&roots[0]);
+            let name = if roots.len() == 1 {
+                base
+            } else {
+                format!("{base}__{}目录", roots.len())
+            };
+            format!("repos-{name}.json")
         }
     };
 
     let t0 = Instant::now();
-    let repos = find_repos(root_path, OsStr::new(".git"))?;
+    // 多个根目录并行扫描（每个 find_repos 内部还会再并行递归）
+    let per_root: Vec<io::Result<Vec<PathBuf>>> = roots
+        .par_iter()
+        .map(|r| find_repos(Path::new(r), OsStr::new(".git")))
+        .collect();
+    let mut repos = Vec::new();
+    for r in per_root {
+        repos.extend(r?);
+    }
     let scan_ms = t0.elapsed().as_millis();
     println!("找到 {} 个仓库", repos.len());
     println!("目录扫描耗时 {} ms", scan_ms);
@@ -530,15 +542,23 @@ fn git_worktree_dirty(dir: &Path) -> bool {
 }
 
 /// 查询某个 git 地址在本地有哪些副本：数量、分支、是否最新、是否有本地改动。
-fn find_by_address(addr: &str, root: &str) -> io::Result<()> {
-    let root_path = Path::new(root);
-    if !root_path.is_dir() {
-        eprintln!("目录不存在：{root}（试试 --help）");
-        std::process::exit(2);
+fn find_by_address(addr: &str, roots: &[String]) -> io::Result<()> {
+    for r in roots {
+        if !Path::new(r).is_dir() {
+            eprintln!("目录不存在：{r}（试试 --help）");
+            std::process::exit(2);
+        }
     }
 
     let needle = normalize_addr(addr);
-    let repos = find_repos(root_path, OsStr::new(".git"))?;
+    let per_root: Vec<io::Result<Vec<PathBuf>>> = roots
+        .par_iter()
+        .map(|r| find_repos(Path::new(r), OsStr::new(".git")))
+        .collect();
+    let mut repos = Vec::new();
+    for r in per_root {
+        repos.extend(r?);
+    }
 
     // 并发收集：remote 匹配地址的仓库（dirty 检查一并并发，不串行）
     let matched: Vec<(PathBuf, Option<String>, BranchStatus, bool)> = repos
@@ -557,7 +577,7 @@ fn find_by_address(addr: &str, root: &str) -> io::Result<()> {
         .collect();
 
     println!("仓库地址：{addr}");
-    println!("扫描目录：{root}");
+    println!("扫描目录：{}", roots.join("  "));
     println!("本地副本：{} 个", matched.len());
     println!();
 
@@ -603,10 +623,10 @@ fn default_root() -> String {
 fn print_help() {
     println!("search — 扫描本地 git 仓库并按线上分支状态汇总\n");
     println!("用法：");
-    println!("  search [--dirty] [扫描根目录]          全量扫描并按 remote 分组输出表格");
-    println!("  search --find <git地址> [扫描目录]     查询某仓库在本地有哪些副本\n");
+    println!("  search [--dirty] [--json <路径>] [扫描根目录]...  全量扫描并按 remote 分组输出表格（可传多个盘/目录）");
+    println!("  search --find <git地址> [扫描目录]...    查询某仓库在本地有哪些副本\n");
     println!("参数：");
-    println!("  [扫描根目录]    默认当前目录（可用环境变量 SEARCH_ROOT 覆盖）");
+    println!("  [扫描根目录]    可传多个（如 D:\\project C:\\），默认当前目录（可用 SEARCH_ROOT 覆盖）");
     println!("  --dirty         全量扫描时也对「✓ 同步」仓库检查本地未提交改动（精确但较慢）");
     println!("  --find <地址>   按仓库地址宽松匹配（ssh/https 协议前缀不同也能比，忽略大小写与尾部 .git）");
     println!("  --json <路径>   指定 JSON 输出路径（默认写入当前目录 repos-<目录名>.json）");
@@ -614,7 +634,7 @@ fn print_help() {
     println!("  SEARCH_ROOT     默认扫描根目录（优先级高于当前目录）\n");
     println!("示例：");
     println!("  search");
-    println!("  search --dirty E:/code");
+    println!("  search --dirty D:\\project C:\\");
     println!("  search --find github.com/foo/bar D:/project\n");
     println!("状态符号：{}
 ", status_legend());
