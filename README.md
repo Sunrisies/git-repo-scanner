@@ -1,4 +1,4 @@
-# search
+# git-repo-scanner
 
 扫描本地多个目录/盘符下的所有 Git 仓库，按 remote 分组输出表格，显示分支、相对线上分支的差距（ahead/behind）以及可选的本地未提交改动检查。
 
@@ -17,8 +17,8 @@
 ## 用法
 
 ```text
-search [--dirty] [--json <路径>] [扫描根目录]...
-search --find <git地址> [扫描目录]...
+git-repo-scanner [--dirty] [--json <路径>] [扫描根目录]...
+git-repo-scanner --find <git地址> [扫描目录]...
 ```
 
 参数：
@@ -35,16 +35,16 @@ search --find <git地址> [扫描目录]...
 
 ```bash
 # 扫描当前目录
-search
+git-repo-scanner
 
 # 同时扫描两个盘，并检查本地改动
-search --dirty D:\project C:\
+git-repo-scanner --dirty D:\project C:\
 
 # 指定 JSON 输出位置
-search --json D:\out\repos.json D:\project
+git-repo-scanner --json D:\out\repos.json D:\project
 
 # 查找某个仓库的所有本地副本
-search --find github.com/foo/bar.git D:\project C:\
+git-repo-scanner --find github.com/foo/bar.git D:\project C:\
 ```
 
 输出示例：
@@ -72,15 +72,15 @@ https://github.com/foo/bar.git
 cargo build --release
 ```
 
-产物在 `target/release/search`（Windows 为 `search.exe`）。
+产物在 `target/release/git-repo-scanner`（Windows 为 `git-repo-scanner.exe`）。
 
 ## 发布
 
 GitHub Actions 会在推送 `v*` 标签时自动为 Linux、macOS、Windows 构建发布版，并上传到对应的 GitHub Release。
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.1.1
+git push origin v0.1.1
 ```
 
 也可以手动触发 workflow（Actions → Build Release → Run workflow）。

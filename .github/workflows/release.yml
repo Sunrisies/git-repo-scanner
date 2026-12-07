@@ -56,9 +56,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pkg="search-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          pkg="git-repo-scanner-${GITHUB_REF_NAME}-${{ matrix.name }}"
           mkdir -p "dist/$pkg"
-          cp "target/${{ matrix.target }}/release/search" "dist/$pkg/"
+          cp "target/${{ matrix.target }}/release/git-repo-scanner" "dist/$pkg/"
           cp README.md "dist/$pkg/"
           cd dist
           tar czf "$pkg.tar.gz" "$pkg"
@@ -69,9 +69,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pkg="search-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          pkg="git-repo-scanner-${GITHUB_REF_NAME}-${{ matrix.name }}"
           mkdir -p "dist/$pkg"
-          cp "target/${{ matrix.target }}/release/search.exe" "dist/$pkg/"
+          cp "target/${{ matrix.target }}/release/git-repo-scanner.exe" "dist/$pkg/"
           cp README.md "dist/$pkg/"
           cd dist
           7z a "$pkg.zip" "$pkg" > /dev/null

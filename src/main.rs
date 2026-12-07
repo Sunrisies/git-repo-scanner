@@ -99,13 +99,13 @@ struct RepoGroup {
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // 帮助：search / search --help / search -h
+    // 帮助：git-repo-scanner / git-repo-scanner --help / -h
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return Ok(());
     }
 
-    // 用法 1：search --find <git地址> [扫描目录]   查询某仓库在本地有哪些副本
+    // 用法 1：git-repo-scanner --find <git地址> [扫描目录]   查询某仓库在本地有哪些副本
     if let Some(pos) = args.iter().position(|a| a == "--find") {
         // 地址和扫描目录都从「非 flag」的参数里取，避免把 --dirty 之类当成目录
         let positional: Vec<&String> = args[pos + 1..]
@@ -113,7 +113,7 @@ fn main() -> io::Result<()> {
             .filter(|a| !a.starts_with("--"))
             .collect();
         if positional.is_empty() {
-            eprintln!("用法：search --find <git地址> [扫描目录]...（试试 --help）");
+            eprintln!("用法：git-repo-scanner --find <git地址> [扫描目录]...（试试 --help）");
             std::process::exit(2);
         }
         let addr = positional[0].clone();
@@ -125,7 +125,7 @@ fn main() -> io::Result<()> {
         return find_by_address(&addr, &roots);
     }
 
-    // 用法 2：search [--dirty] [--json <路径>] [扫描根目录]...
+    // 用法 2：git-repo-scanner [--dirty] [--json <路径>] [扫描根目录]...
     //   --dirty：全量扫描时也对「✓ 同步」仓库检查本地未提交改动（慢，准确）
     //   可传多个根目录（如 D:\project C:\），结果合并成一张表/一份 JSON
     let check_dirty = args.iter().any(|a| a == "--dirty");
@@ -681,10 +681,10 @@ fn default_root() -> String {
 
 /// 打印中文帮助信息
 fn print_help() {
-    println!("search — 扫描本地 git 仓库并按线上分支状态汇总\n");
+    println!("git-repo-scanner — 扫描本地 git 仓库并按线上分支状态汇总\n");
     println!("用法：");
-    println!("  search [--dirty] [--json <路径>] [扫描根目录]...  全量扫描并按 remote 分组输出表格（可传多个盘/目录）");
-    println!("  search --find <git地址> [扫描目录]...    查询某仓库在本地有哪些副本\n");
+    println!("  git-repo-scanner [--dirty] [--json <路径>] [扫描根目录]...  全量扫描并按 remote 分组输出表格（可传多个盘/目录）");
+    println!("  git-repo-scanner --find <git地址> [扫描目录]...    查询某仓库在本地有哪些副本\n");
     println!("参数：");
     println!("  [扫描根目录]    可传多个（如 D:\\project C:\\），默认当前目录（可用 SEARCH_ROOT 覆盖）");
     println!("  --dirty         全量扫描时也对「✓ 同步」仓库检查本地未提交改动（精确但较慢）");
@@ -693,9 +693,9 @@ fn print_help() {
     println!("\n环境变量：");
     println!("  SEARCH_ROOT     默认扫描根目录（优先级高于当前目录）\n");
     println!("示例：");
-    println!("  search");
-    println!("  search --dirty D:\\project C:\\");
-    println!("  search --find github.com/foo/bar D:/project\n");
+    println!("  git-repo-scanner");
+    println!("  git-repo-scanner --dirty D:\\project C:\\");
+    println!("  git-repo-scanner --find github.com/foo/bar D:/project\n");
     println!("状态符号：{}
 ", status_legend());
     println!("输出：");
