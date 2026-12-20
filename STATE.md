@@ -22,9 +22,11 @@
 - [x] Homebrew Formula + 更新脚本 + workflow 同步
 - [x] Cargo.toml 1.0.0、README/CHANGELOG
 - [x] 完整测试、真实只读验收（本地）
-- [ ] 提交推送开 PR、跟进 CI 至可合并
-- [ ] 手动 workflow_dispatch 发布演练（v1.0.0 artifacts）与 Homebrew 安装升级演练
-- [ ] 汇报验收证据、PR 与剩余发布步骤
+- [x] 提交推送并开 PR #2：https://github.com/Sunrisies/git-repo-scanner/pull/2
+- [x] 手动 workflow_dispatch 发布演练 run 50606514252（version=v1.0.0）：四平台产物/校验和/压缩包含 README+CHANGELOG 全部通过，Publish Release skipped，未产生新 Release
+- [x] 用真实演练产物生成 Formula 并用本机 Homebrew 本地 tap 完成 0.1.1 → 1.0.0 安装升级、brew test 与 compare 冒烟（演练后已清理本地 tap/安装）
+- [x] 真实只读验收：~/orca/projects 10 个仓库运行 scan/compare/doctor/size，前后 git status 与 .git/index mtime 完全不变，无凭据泄漏
+- [ ] 等待最终 PR CI 全绿并汇报验收证据、PR 与剩余发布步骤
 
 ## 重要路径
 - 分支：`feat/v1.0.0-tools`（基于 origin/master 1ec8276）

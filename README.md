@@ -31,6 +31,8 @@ Formula 维护在本仓库的 `Formula/git-repo-scanner.rb`；**不创建外部 
 
 ```bash
 brew tap Sunrisies/git-repo-scanner https://github.com/Sunrisies/git-repo-scanner
+# Homebrew 7+ 会拒绝加载非官方 tap，需要先信任本仓 tap：
+brew trust --tap sunrisies/git-repo-scanner
 brew install git-repo-scanner
 git-repo-scanner --version
 
@@ -39,15 +41,17 @@ brew update
 brew upgrade git-repo-scanner
 ```
 
-也可以直接安装本仓 Formula 文件：
+也可以把本地仓库作为 tap 安装（Homebrew 7+ 同样需要 trust）：
 
 ```bash
-brew install --formula ./Formula/git-repo-scanner.rb
-# 更新仓库后可重新安装以升级
-git pull && brew reinstall --formula ./Formula/git-repo-scanner.rb
+brew tap sunrisies/git-repo-scanner-local "$(pwd)"
+brew trust --tap sunrisies/git-repo-scanner-local
+brew install sunrisies/git-repo-scanner-local/git-repo-scanner
+# 更新仓库并重新 pull 后升级
+brew upgrade sunrisies/git-repo-scanner-local/git-repo-scanner
 ```
 
-> 推送 `v*` 标签发布时，Release workflow 会自动运行 `scripts/update-formula.sh` 并把最新版本/URL/SHA256 提交回 `master` 的 `Formula/git-repo-scanner.rb`；升级前先 `git pull` 或 `brew update`。公式当前指向最新已同步的发布版本，`v1.0.0` 发布后即可升级到 1.0.0。
+> 推送 `v*` 标签发布时，Release workflow 会自动运行 `scripts/update-formula.sh` 并把最新版本/URL/SHA256 提交回 `master` 的 `Formula/git-repo-scanner.rb`；升级前先 `git pull` 或 `brew update`。公式当前指向最新已同步的发布版本，`v1.0.0` 发布后即可升级到 1.0.0。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
 
 ### 方式二：下载预编译包（推荐通用）
 
