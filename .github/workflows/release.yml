@@ -90,10 +90,10 @@ jobs:
         run: |
           set -euo pipefail
           pkg="git-repo-scanner-${PACKAGE_VERSION}-${{ matrix.name }}"
-          mkdir -p "dist/${pkg}"
-          cp "target/${{ matrix.target }}/release/git-repo-scanner" "dist/${pkg}/"
-          cp README.md "dist/${pkg}/"
-          (cd dist && tar czf "${pkg}.tar.gz" "${pkg}")
+          mkdir -p "stage/${pkg}" dist
+          cp "target/${{ matrix.target }}/release/git-repo-scanner" "stage/${pkg}/"
+          cp README.md "stage/${pkg}/"
+          (cd stage && tar czf "../dist/${pkg}.tar.gz" "${pkg}")
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
             hash="$(sha256sum "${pkg}.tar.gz" | awk '{print $1}')"
@@ -110,10 +110,10 @@ jobs:
         run: |
           set -euo pipefail
           pkg="git-repo-scanner-${PACKAGE_VERSION}-${{ matrix.name }}"
-          mkdir -p "dist/${pkg}"
-          cp "target/${{ matrix.target }}/release/git-repo-scanner.exe" "dist/${pkg}/"
-          cp README.md "dist/${pkg}/"
-          (cd dist && 7z a "${pkg}.zip" "${pkg}" > /dev/null)
+          mkdir -p "stage/${pkg}" dist
+          cp "target/${{ matrix.target }}/release/git-repo-scanner.exe" "stage/${pkg}/"
+          cp README.md "stage/${pkg}/"
+          (cd stage && 7z a "../dist/${pkg}.zip" "${pkg}" > /dev/null)
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then
             hash="$(sha256sum "${pkg}.zip" | awk '{print $1}')"
