@@ -51,7 +51,7 @@ brew install sunrisies/git-repo-scanner-local/git-repo-scanner
 brew upgrade sunrisies/git-repo-scanner-local/git-repo-scanner
 ```
 
-> 推送 `v*` 标签发布时，Release workflow 会自动运行 `scripts/update-formula.sh` 并把最新版本/URL/SHA256 提交回 `master` 的 `Formula/git-repo-scanner.rb`；升级前先 `git pull` 或 `brew update`。公式当前指向最新已同步的发布版本，`v1.0.0` 发布后即可升级到 1.0.0。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
+> 主分支（`main`，迁移期兼容 `master`）版本提升且 CI 成功后，Release workflow 会自动打标签、构建四平台产物、校验、发布 Release，并运行 `scripts/update-formula.sh` 把最新版本/URL/SHA256 提交回当前默认分支的 `Formula/git-repo-scanner.rb`（只推当前默认分支，绝不推回旧分支）；升级前先 `git pull` 或 `brew update`。公式指向最新已同步的发布版本，`v1.0.0` 发布后即可升级到 1.0.0。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
 
 ### 方式二：下载预编译包（推荐通用）
 
@@ -208,6 +208,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets
 cargo build --locked --release # 注意：若设置 CARGO_TARGET_DIR 以该目录为准
 bash scripts/test-update-formula.sh
+bash scripts/test-verify-artifacts.sh target/release/git-repo-scanner
 ruby -c Formula/git-repo-scanner.rb
 ```
 
@@ -236,11 +237,14 @@ ruby -c Formula/git-repo-scanner.rb
 
 ## CI 与发布
 
-- **CI**（`.github/workflows/ci.yml`）：`pull_request` 与 `master` 推送触发，运行 fmt、clippy `-D warnings`、全部测试、Formula 脚本自测、Formula 语法校验、release 构建及 Ubuntu / macOS / Windows 三平台构建；权限仅 `contents: read`。
+默认分支为 `main`（从 `master` 通过 GitHub 原生重命名迁移；迁移兼容期 workflow 同时监听 `main` 与 `master`，并始终通过 GitHub API 动态读取当前默认分支来同步 Formula，绝不推回旧分支）。
+
+- **CI**（`.github/workflows/ci.yml`）：`pull_request`、推送到默认分支 `main`（兼容 `master`）以及手动 `workflow_dispatch` 触发，运行 fmt、clippy `-D warnings`、全部测试、shell 脚本语法检查、Formula 同步脚本自测、Formula Ruby 语法校验、release 构建及 Ubuntu / macOS / Windows 三平台构建；权限仅 `contents: read`。
 - **Build Release**（`.github/workflows/release.yml`）：
-  - 推送 `v*` 标签：构建 Linux x64、macOS Intel/Apple Silicon、Windows x64 四个独立压缩包（含二进制、`README.md`、`CHANGELOG.md`）与 `.sha256`，生成 `SHA256SUMS`，发布 GitHub Release；随后运行 `scripts/update-formula.sh` 同步本仓 `Formula/git-repo-scanner.rb` 并提交推回 `master`
-  - 手动触发（`workflow_dispatch`）：只构建并上传 artifacts（不发布 Release、不同步 Formula），可填 `version` 输入（如 `v1.0.0` 用于发布演练）
-  - 最小权限：workflow 顶层与 build 任务 `contents: read`，仅 release 任务 `contents: write`
+  - **自动发布**：`workflow_run` 监听 `CI` 完成事件（仅默认分支 `main`/`master` 的 `push` 且 CI 成功）。`prepare` 读取 `Cargo.toml` 版本并做幂等/防覆盖检查：若同名 Release 已存在则跳过（防重复发布）；若同名标签已存在且指向其他提交则拒绝覆盖并跳过；否则四平台构建 → `scripts/verify-release-artifacts.sh` 校验 4 个压缩包、`.sha256`、压缩包内容并实际运行 Linux 二进制 `--version`/`--help` → 不存在标签时创建并推送标签（使用 `GITHUB_TOKEN` 推送标签不会触发下游 workflow，因此同一 run 继续完成发布与 Formula 同步）→ 发布 GitHub Release → 动态获取当前默认分支并同步本仓 `Formula/git-repo-scanner.rb`（提交带 `[skip ci]`，防止递归）
+  - **手动推送 `v*` 标签**：同样进入校验/构建/发布/Formula 同步流程；已有 Release 跳过，不覆盖已有标签
+  - **手动演练（`workflow_dispatch`）**：只构建并上传四平台 artifacts（不发布 Release、不打标签、不同步 Formula），可填 `version` 输入（如 `v1.0.0`）
+  - 最小权限：workflow 顶层与 prepare/build 任务 `contents: read`，仅 release 任务 `contents: write`；并发组按目标提交串行，避免同一提交重复发布
 
 | 任务 | Runner | Rust target | 压缩包 |
 | --- | --- | --- | --- |
@@ -249,16 +253,38 @@ ruby -c Formula/git-repo-scanner.rb
 | `macos-aarch64` | `macos-15` | `aarch64-apple-darwin` | `.tar.gz` |
 | `windows-x86_64` | `windows-latest` | `x86_64-pc-windows-msvc` | `.zip` |
 
-### 维护者发布步骤（PR 合并后）
+### 维护者发布步骤
+
+**推荐：版本提升后自动发布（无需手动打标签）**
 
 ```bash
-git checkout master && git pull
-git tag v1.0.0
-git push origin v1.0.0
+git checkout main && git pull
+# 修改 Cargo.toml 的 version（如 1.0.1）与 Cargo.lock / CHANGELOG，提交并合并到 main
 ```
 
-随后 `Build Release` 会自动：构建 4 平台产物 → 发布 GitHub Release 与校验文件 → 同步 `Formula/git-repo-scanner.rb` 到 `master`。发布后验证：
+合并到 `main` 后 CI 自动运行；CI 成功后 `Build Release` 自动检测到新版本：校验/防覆盖 → 四平台构建与校验 → 创建并推送标签 `vX.Y.Z` → 发布 GitHub Release → 同步 `Formula/git-repo-scanner.rb` 到当前默认分支。已有同名 Release 的版本不会重复发布；已有标签不会被移动或覆盖。
+
+**可选：手动标签发布**
+
+```bash
+git checkout main && git pull
+git tag v1.0.1 && git push origin v1.0.1
+```
+
+手动推送的 `v*` 标签同样会校验/构建/发布并同步 Formula（已有 Release 则跳过）。
+
+**手动演练（不发布）**
+
+在 Actions 页面手动运行 `Build Release` 并填写 `version`（如 `v1.0.0`），只会构建并上传四平台 artifacts，不会打标签/发布/修改 Formula。
+
+发布后验证：
 
 1. Release 资产包含 4 个压缩包、4 个 `.sha256` 与 `SHA256SUMS`，校验全部通过
-2. `Formula/git-repo-scanner.rb` 已更新为 `1.0.0` 与新的 URL/SHA256
-3. `brew update && brew upgrade git-repo-scanner` 升级到 `1.0.0`（或新环境 `brew tap ... && brew install`）
+2. `Formula/git-repo-scanner.rb` 已更新为对应版本与新的 URL/SHA256
+3. `brew update && brew upgrade git-repo-scanner` 升级到新版本（或新环境 `brew tap ... && brew install`）
+
+## 分支迁移说明（master → main）
+
+- GitHub 原生重命名默认分支 `master` → `main` 后，旧 `master` 名称不应再被推送；本次 migration 后所有文档、脚本、workflow 的默认分支引用更新为 `main`。
+- 迁移兼容：`ci.yml` / `release.yml` 的触发分支同时包含 `main` 与 `master`；Formula 同步只用 GitHub API 读取当前默认分支并推送到该分支，若迁移期间默认分支发生变化会重新拉取并在新默认分支生成/推送，避免推回旧分支。
+- 不使用 PAT 或额外 token：自动发布在同一 workflow run 内完成打标签、构建、发布与 Formula 同步，规避 `GITHUB_TOKEN` 推送标签不触发下游 workflow 的问题；Formula 同步提交带 `[skip ci]` 防递归。

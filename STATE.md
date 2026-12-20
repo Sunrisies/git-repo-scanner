@@ -1,34 +1,33 @@
 # STATE — git-repo-scanner
 
-## 目标（当前任务）
-按规划实现 v1.0.0：compare / doctor / size 三个只读命令，完善嵌套/裸仓/worktree/子模块/权限/符号链接处理，表格与脱敏 JSON/Markdown 报告导出，Homebrew Formula 与 Actions 自动同步，版本 1.0.0，中文文档与 CHANGELOG，完整测试与只读/安装/发布演练；从最新 master 开独立分支，提交并开 PR，不合并、不打标签、不实际发布。
+## 当前任务
+按 owner 明确授权：在 `/Volumes/Mac/project/github-work/git-repo-scanner` 独立工作，实现主分支版本提升后 CI 成功自动打标签/四平台构建校验/发布 Release/同步 Formula，兼容 master→main 迁移；测试并开 PR，检查通过后按授权合并进 master，再用 GitHub 原生 rename 改为 main，核验默认分支、保护规则、CI、发布资产与 Formula；以自动流程补发当前 v1.0.0（当前未发布、不另行升版本）。
 
 ## 当前进度
-- 已核实 PR #1 已合并（merge commit 1ec8276），最新发布仍为 v0.1.1；已从 origin/master 创建新分支 `feat/v1.0.0-tools`。
-- 已开始拆分前任务完成，现有模块 main/cli/app/scan/remote/model/report 与 11 单元 + 9 端到端测试。
-- 已实现 v1.0.0 全部功能：compare/doctor/size、嵌套/裸仓/worktree/子模块/权限/符号链接、脱敏 JSON/Markdown 报告、Homebrew Formula 与同步脚本、workflow 更新、版本 1.0.0、README/CHANGELOG、17 单元 + 14 端到端测试。
-- 本地 fmt/clippy/test/release build/Formula 自测/brew style 通过；已对 ~/orca/projects 完成 10 仓真实只读验收（scan/compare/doctor/size，无凭据泄漏）。
+- 已核实：PR #2 已合并（1fc7a09），v1.0.0 尚未打标签/发布；最新 Release 仍为 v0.1.1；默认分支 master，无分支保护/rulesets，default workflow permissions=read。
+- 已克隆到 `/Volumes/Mac/project/github-work/git-repo-scanner` 并从 origin/master 建分支 `chore/auto-release-main-migration`。
+- 已重写 CI/release workflow：
+  - CI 触发 pull_request + push main/master + workflow_dispatch；增加 shell 脚本语法/Formula 校验。
+  - Build Release：workflow_run 监听 CI 成功后自动发布（Cargo.toml 版本 → 幂等/防覆盖检查 → 四平台 build → verify artifacts → 创建缺失标签/不覆盖已有标签 → 发布 Release → 动态默认分支同步 Formula），保留手动 tag push 校验发布与 workflow_dispatch 仅 artifacts 演练。
+  - 新增 scripts/verify-release-artifacts.sh 校验压缩包/哈希/内容与 Linux 二进制。
+- 已更新 README/CHANGELOG/AGENTS/STATE 的 main 引用与自动发布说明。
 
 ## 关键决策
-- 保持只读，不修改被扫描仓库，不自动 fetch；新命令默认离线并明确局限。
-- 子命令：`compare`（真实同源 + 提交图比较）、`doctor`（保守风险评估）、`size`（磁盘/去重/可释放估算），保留原默认扫描命令。
-- `--report <path>` 导出脱敏 Markdown 报告；`--format json`/`--json` 保持脱敏 JSON。
-- Homebrew 采用本仓 `Formula/git-repo-scanner.rb` 方案，不新建外部 tap 仓库；标签发布 workflow 自动更新 formula。
-- 版本升至 1.0.0；未获合并授权不合并不打标签。
+- 不使用 PAT：自动发布通过 workflow_run 在同一 run 完成标签/构建/发布/Formula，规避 GITHUB_TOKEN 推标签不触发下游。
+- 标签只在四平台构建与校验成功后创建；已有同名 Release 跳过；已有标签指向其他提交时拒绝覆盖。
+- Formula 同步通过 GitHub API 动态读取 default_branch，迁移期间只推当前默认分支且提交带 [skip ci]。
+- 合并 PR 后等待 CI/自动发布完成再执行 GitHub 原生 rename master→main，避免迁移竞态。
 
 ## 待办
-- [x] 扩展 repo 模型/扫描：nested、bare、worktree、submodule、权限、symlink 安全
-- [x] 实现 compare / doctor / size 与报告导出
-- [x] Homebrew Formula + 更新脚本 + workflow 同步
-- [x] Cargo.toml 1.0.0、README/CHANGELOG
-- [x] 完整测试、真实只读验收（本地）
-- [x] 提交推送并开 PR #2：https://github.com/Sunrisies/git-repo-scanner/pull/2
-- [x] 手动 workflow_dispatch 发布演练 run 50606514252（version=v1.0.0）：四平台产物/校验和/压缩包含 README+CHANGELOG 全部通过，Publish Release skipped，未产生新 Release
-- [x] 用真实演练产物生成 Formula 并用本机 Homebrew 本地 tap 完成 0.1.1 → 1.0.0 安装升级、brew test 与 compare 冒烟（演练后已清理本地 tap/安装）
-- [x] 真实只读验收：~/orca/projects 10 个仓库运行 scan/compare/doctor/size，前后 git status 与 .git/index mtime 完全不变，无凭据泄漏
-- [ ] 等待最终 PR CI 全绿并汇报验收证据、PR 与剩余发布步骤
+- [x] 实现 workflow/脚本/文档更新
+- [x] 本地验证：cargo fmt/clippy/test 全绿、YAML 语法、shell 语法、Formula 自测、verify artifacts 正向/篡改自测通过
+- [ ] 推送分支、开 PR、等待 CI 全绿
+- [ ] 按授权合并 PR 进 master，观察 CI 成功后自动发布 v1.0.0（tag/四平台资产/校验/Release/Formula 同步）
+- [ ] GitHub 原生 rename master→main；核验默认分支、保护规则、CI、发布资产、Formula；防止推回旧分支
+- [ ] 核验迁移后 CI/自动发布不重复发布；汇报链接与验证结果
 
 ## 重要路径
-- 分支：`feat/v1.0.0-tools`（基于 origin/master 1ec8276）
-- 仓库：`~/orca/projects/git-repo-scanner`
-- 既有 PR #1：https://github.com/Sunrisies/git-repo-scanner/pull/1
+- 仓库：`/Volumes/Mac/project/github-work/git-repo-scanner`
+- 分支：`chore/auto-release-main-migration`
+- 工作流：`.github/workflows/{ci,release}.yml`
+- 校验脚本：`scripts/verify-release-artifacts.sh`
