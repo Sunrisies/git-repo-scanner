@@ -33,11 +33,12 @@
 ## 待办
 - [x] 推送分支并创建 PR（#1）
 - [x] 通过 workflow_dispatch 实际验证 release 打包 workflow（run 50603916758，仅 artifacts，不发布）
-- [ ] 推送代码拆分/文档更新提交，等待最终 PR CI 全绿
-- [ ] 汇报 PR 链接、验证结果与使用方式
+- [x] 推送代码拆分/文档更新提交（2d5509e），最终 PR CI run 50604114395 全绿
+- [x] 手动 Build Release run 50604123313 四个平台成功、产物校验通过、无新 Release
+- [x] PR #1 状态 CLEAN / MERGEABLE（未合并、未打标签、未发布）
 
 ## 下一步
-提交代码拆分与 STATE 更新，推送并确认最终 CI 全绿；PR #1 保持打开，不合并、不打标签、不发布。
+PR #1 已可合并，等待 owner 审核合并；不要合并、打标签或发布 Release。
 
 ## 重要路径
 - 分支：`feat/cli-metadata-and-release`（基于 master 89c79f2）
