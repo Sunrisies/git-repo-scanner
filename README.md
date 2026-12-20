@@ -191,7 +191,20 @@ cargo test --locked --all-targets
 cargo build --locked --release
 ```
 
-测试包含 `src/main.rs` 中的单元测试（地址脱敏/归一化、分组、参数解析等）与 `tests/cli.rs` 中的端到端测试（真实 git 仓库、表格/JSON/分组/查找/--dirty/异常仓库/多根目录）。
+测试包含各模块内的单元测试（地址脱敏/归一化、分组、参数解析、状态标签等）与 `tests/cli.rs` 中的端到端测试（真实 git 仓库、表格/JSON/分组/查找/--dirty/异常仓库/多根目录）。
+
+## 代码结构
+
+| 文件 | 职责 |
+| --- | --- |
+| `src/main.rs` | 程序入口，解析命令行并分发帮助/版本/执行 |
+| `src/cli.rs` | 选项解析、帮助/版本文本、默认根目录与状态图例 |
+| `src/app.rs` | 全量扫描/`--find` 流程编排、JSON 文件输出 |
+| `src/scan.rs` | 目录递归扫描、`.git` 纯文件解析、HEAD/标签/状态/工作区检测 |
+| `src/remote.rs` | 远端地址凭据脱敏、地址归一化、仓库名提取 |
+| `src/model.rs` | 数据结构与分支状态定义 |
+| `src/report.rs` | 同源/同名分组、排序与表格渲染 |
+| `tests/cli.rs` | 端到端 CLI 集成测试 |
 
 ## 发布与 CI
 

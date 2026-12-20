@@ -24,7 +24,13 @@ cargo run -- --format json .
 ```
 
 ## 目录结构
-- `src/main.rs`：CLI 参数解析、扫描/解析逻辑、分组与输出、单元测试
+- `src/main.rs`：入口与模块声明
+- `src/cli.rs`：参数解析、帮助/版本、默认根目录
+- `src/app.rs`：扫描/查找流程编排与 JSON 输出
+- `src/scan.rs`：目录扫描、`.git` 纯文件解析、HEAD/标签/状态/工作区
+- `src/remote.rs`：凭据脱敏、地址归一化、仓库名提取
+- `src/model.rs`：数据结构与分支状态
+- `src/report.rs`：同源/同名分组与表格渲染
 - `tests/cli.rs`：端到端 CLI 集成测试
 - `.github/workflows/ci.yml`：PR/主分支构建测试
 - `.github/workflows/release.yml`：标签发布与手动打包
