@@ -5,14 +5,25 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      version:
+        description: '手动构建的包版本名（留空则使用 manual-<短 SHA>；标签触发时始终使用标签名）'
+        required: false
+        type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -38,6 +49,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      - name: Compute package version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            version="${INPUT_VERSION}"
+          else
+            version="manual-${GITHUB_SHA:0:7}"
+          fi
+          # 只允许安全字符，避免分支名/斜杠破坏文件名
+          version="${version//[^A-Za-z0-9._-]/-}"
+          if [[ -z "${version}" ]]; then
+            version="manual-${GITHUB_SHA:0:7}"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "PACKAGE_VERSION=${version}" >> "${GITHUB_ENV}"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -56,38 +89,55 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pkg="git-repo-scanner-${GITHUB_REF_NAME}-${{ matrix.name }}"
-          mkdir -p "dist/$pkg"
-          cp "target/${{ matrix.target }}/release/git-repo-scanner" "dist/$pkg/"
-          cp README.md "dist/$pkg/"
+          pkg="git-repo-scanner-${PACKAGE_VERSION}-${{ matrix.name }}"
+          mkdir -p "dist/${pkg}"
+          cp "target/${{ matrix.target }}/release/git-repo-scanner" "dist/${pkg}/"
+          cp README.md "dist/${pkg}/"
+          (cd dist && tar czf "${pkg}.tar.gz" "${pkg}")
           cd dist
-          tar czf "$pkg.tar.gz" "$pkg"
-          sha256sum "$pkg.tar.gz" > "$pkg.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            hash="$(sha256sum "${pkg}.tar.gz" | awk '{print $1}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            hash="$(shasum -a 256 "${pkg}.tar.gz" | awk '{print $1}')"
+          else
+            hash="$(certutil -hashfile "${pkg}.tar.gz" SHA256 | sed -n '2p' | tr -d ' \r')"
+          fi
+          printf '%s  %s\n' "${hash}" "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
 
       - name: Package (Windows)
         if: matrix.archive == 'zip'
         shell: bash
         run: |
           set -euo pipefail
-          pkg="git-repo-scanner-${GITHUB_REF_NAME}-${{ matrix.name }}"
-          mkdir -p "dist/$pkg"
-          cp "target/${{ matrix.target }}/release/git-repo-scanner.exe" "dist/$pkg/"
-          cp README.md "dist/$pkg/"
+          pkg="git-repo-scanner-${PACKAGE_VERSION}-${{ matrix.name }}"
+          mkdir -p "dist/${pkg}"
+          cp "target/${{ matrix.target }}/release/git-repo-scanner.exe" "dist/${pkg}/"
+          cp README.md "dist/${pkg}/"
+          (cd dist && 7z a "${pkg}.zip" "${pkg}" > /dev/null)
           cd dist
-          7z a "$pkg.zip" "$pkg" > /dev/null
-          sha256sum "$pkg.zip" > "$pkg.zip.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            hash="$(sha256sum "${pkg}.zip" | awk '{print $1}')"
+          elif command -v shasum >/dev/null 2>&1; then
+            hash="$(shasum -a 256 "${pkg}.zip" | awk '{print $1}')"
+          else
+            hash="$(certutil -hashfile "${pkg}.zip" SHA256 | sed -n '2p' | tr -d ' \r')"
+          fi
+          printf '%s  %s\n' "${hash}" "${pkg}.zip" > "${pkg}.zip.sha256"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: dist/*
+          if-no-files-found: error
 
   release:
     name: Publish Release
     runs-on: ubuntu-latest
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
 
     steps:
       - name: Download artifacts
@@ -95,6 +145,14 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          cat ./*.sha256 | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
