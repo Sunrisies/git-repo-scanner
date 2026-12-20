@@ -1,37 +1,62 @@
-// 扫描/查找命令编排与 JSON 文件输出。
+// 程序流程编排：scan/find 执行、子命令分发、JSON/报告文件输出。
 
-use crate::cli::{GroupBy, Options, OutputFormat, status_legend};
+use crate::cli::{CommandKind, GroupBy, Options, OutputFormat, status_legend};
 use crate::model::{FindResult, RepoInfo, branch_label};
 use crate::remote::{normalize_addr, sanitize_remote_url};
 use crate::report::{
-    dirty_label, group_by_name, group_by_remote, print_table, short_head, tags_label,
+    dirty_label, group_by_name, group_by_remote, markdown_report, print_table, short_head,
+    tags_label,
 };
 use crate::scan::{
-    find_repos, git_worktree_dirty, read_repo_info, reset_skipped_dirs, skipped_dirs,
+    discover_in_roots, git_worktree_dirty, read_repo_info, reset_skipped_dirs, skipped_dirs,
 };
 use rayon::prelude::*;
-use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 pub(crate) fn run(opts: Options) -> Result<(), String> {
     if let Some(addr) = &opts.find {
-        return find_by_address(addr, &opts.roots, opts.format, opts.json_path.as_deref());
+        return find_by_address(
+            addr,
+            &opts.roots,
+            opts.format,
+            opts.json_path.as_deref(),
+            opts.report_path.as_deref(),
+        );
     }
+    match opts.command {
+        CommandKind::Scan => run_scan(&opts),
+        CommandKind::Compare => crate::compare::run(&opts),
+        CommandKind::Doctor => crate::doctor::run(&opts),
+        CommandKind::Size => crate::size::run(&opts),
+    }
+}
 
+pub(crate) fn write_text_file(path: &str, content: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
+        }
+    }
+    let body = if content.ends_with('\n') {
+        content.to_string()
+    } else {
+        format!("{content}\n")
+    };
+    fs::write(p, body).map_err(|e| format!("无法写入 {path}：{e}"))
+}
+
+pub(crate) fn write_json_file(path: &str, json: &str) -> Result<(), String> {
+    write_text_file(path, json)
+}
+
+fn run_scan(opts: &Options) -> Result<(), String> {
     let t0 = Instant::now();
     reset_skipped_dirs();
-    // 多个根目录并行扫描（每个 find_repos 内部还会再并行递归，权限错误跳过）
-    let per_root: Vec<Vec<PathBuf>> = opts
-        .roots
-        .par_iter()
-        .map(|r| find_repos(Path::new(r), OsStr::new(".git")))
-        .collect();
-    let mut repos = Vec::new();
-    for r in per_root {
-        repos.extend(r);
-    }
+    let repos = discover_in_roots(&opts.roots);
     let scan_ms = t0.elapsed().as_millis();
     let skipped = skipped_dirs();
     if opts.format == OutputFormat::Table {
@@ -48,7 +73,6 @@ pub(crate) fn run(opts: Options) -> Result<(), String> {
         println!("目录扫描耗时 {} ms", scan_ms);
     }
 
-    // 读取每个仓库的分支/HEAD/标签/remote/状态（纯文件优先），可选并发检查本地改动
     let t1 = Instant::now();
     let infos: Vec<RepoInfo> = repos
         .par_iter()
@@ -75,13 +99,15 @@ pub(crate) fn run(opts: Options) -> Result<(), String> {
     let json =
         serde_json::to_string_pretty(&groups).map_err(|e| format!("JSON 序列化失败：{e}"))?;
 
-    // 显式 --json <路径> 总是写文件；表格模式且未指定时沿用原来的默认文件名
     if let Some(path) = opts.json_path.as_deref() {
         write_json_file(path, &json)?;
     } else if opts.format == OutputFormat::Table {
         let path = default_json_path(&opts.roots);
         write_json_file(&path, &json)?;
         println!("已写入 {path}");
+    }
+    if let Some(path) = opts.report_path.as_deref() {
+        write_text_file(path, &markdown_report(&groups, opts.group_by))?;
     }
 
     match opts.format {
@@ -90,21 +116,13 @@ pub(crate) fn run(opts: Options) -> Result<(), String> {
             if let Some(path) = opts.json_path.as_deref() {
                 println!("已写入 {path}");
             }
+            if let Some(path) = opts.report_path.as_deref() {
+                println!("已写入报告 {path}");
+            }
             print_table(&groups, opts.group_by);
         }
     }
     Ok(())
-}
-
-fn write_json_file(path: &str, json: &str) -> Result<(), String> {
-    let p = Path::new(path);
-    if let Some(parent) = p.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("无法创建目录 {}：{e}", parent.display()))?;
-        }
-    }
-    fs::write(p, format!("{json}\n")).map_err(|e| format!("无法写入 {path}：{e}"))
 }
 
 fn default_json_path(roots: &[String]) -> String {
@@ -132,21 +150,14 @@ fn find_by_address(
     roots: &[String],
     format: OutputFormat,
     json_path: Option<&str>,
+    report_path: Option<&str>,
 ) -> Result<(), String> {
     let clean_addr = sanitize_remote_url(addr);
     let needle = normalize_addr(addr);
     reset_skipped_dirs();
-    let per_root: Vec<Vec<PathBuf>> = roots
-        .par_iter()
-        .map(|r| find_repos(Path::new(r), OsStr::new(".git")))
-        .collect();
-    let mut repos = Vec::new();
-    for r in per_root {
-        repos.extend(r);
-    }
+    let repos = discover_in_roots(roots);
     let skipped = skipped_dirs();
 
-    // 并发收集：remote 匹配地址的仓库（dirty 检查一并并发，不串行）
     let mut matched: Vec<RepoInfo> = repos
         .par_iter()
         .filter_map(|dir| {
@@ -178,6 +189,9 @@ fn find_by_address(
     if let Some(path) = json_path {
         write_json_file(path, &json)?;
     }
+    if let Some(path) = report_path {
+        write_text_file(path, &render_find_markdown(&result))?;
+    }
 
     if format == OutputFormat::Json {
         println!("{json}");
@@ -188,6 +202,12 @@ fn find_by_address(
     println!("扫描目录：{}", roots.join("  "));
     if skipped > 0 {
         println!("跳过 {} 个无法读取的目录（权限/IO 错误）", skipped);
+    }
+    if let Some(path) = json_path {
+        println!("已写入 {path}");
+    }
+    if let Some(path) = report_path {
+        println!("已写入报告 {path}");
     }
     println!("本地副本：{} 个", matched.len());
     println!();
@@ -222,4 +242,37 @@ fn find_by_address(
     println!("本地改动：git status 是否有未提交变更（含未跟踪文件）");
     println!("remote 地址中的凭据已脱敏（***）。");
     Ok(())
+}
+
+fn render_find_markdown(result: &FindResult) -> String {
+    let mut out = String::new();
+    out.push_str("# git-repo-scanner --find 报告\n\n");
+    out.push_str(&format!(
+        "- 版本：`{}`\n- 查询地址：`{}`\n- 扫描目录：{}\n- 本地副本：{} 个\n- 跳过目录：{}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        result.address,
+        result.roots.join("  "),
+        result.count,
+        result.skipped_dirs
+    ));
+    if result.repos.is_empty() {
+        out.push_str("未找到匹配的本地副本。\n");
+        return out;
+    }
+    out.push_str("| 仓库 | 形态 | 分支 | 状态 | 本地改动 | HEAD | Tags |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- |\n");
+    for r in &result.repos {
+        out.push_str(&format!(
+            "| {} | {:?} | {} | {} | {} | {} | {} |\n",
+            r.path.display().to_string().replace('|', "\\|"),
+            r.kind,
+            branch_label(&r.branch, &r.status),
+            r.status.label(),
+            dirty_label(r.dirty),
+            short_head(&r.head),
+            tags_label(&r.tags)
+        ));
+    }
+    out.push_str("\n> remote 地址中的凭据已脱敏为 `***`。\n");
+    out
 }

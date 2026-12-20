@@ -1,6 +1,16 @@
 use serde::Serialize;
 use std::path::PathBuf;
 
+/// 仓库形态：普通仓库、裸仓、链接 worktree、子模块。
+#[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RepoKind {
+    Normal,
+    Bare,
+    Worktree,
+    Submodule,
+}
+
 /// 相对线上(origin/同名分支)的状态
 #[derive(Debug, Serialize, Clone, PartialEq)]
 pub(crate) enum BranchStatus {
@@ -75,6 +85,7 @@ impl BranchStatus {
 pub(crate) struct RepoInfo {
     pub(crate) path: PathBuf,
     pub(crate) name: String,
+    pub(crate) kind: RepoKind,
     pub(crate) branch: Option<String>, // None = detached HEAD / 读不到
     pub(crate) head: Option<String>,   // HEAD commit（完整 SHA），读不到为 None
     pub(crate) tags: Vec<String>,      // 指向 HEAD 的标签名

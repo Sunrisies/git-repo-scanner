@@ -3,10 +3,14 @@
 
 mod app;
 mod cli;
+mod compare;
+mod doctor;
+mod gitcmd;
 mod model;
 mod remote;
 mod report;
 mod scan;
+mod size;
 
 use cli::{ParseOutcome, parse_args, print_help, print_version, validate_roots};
 

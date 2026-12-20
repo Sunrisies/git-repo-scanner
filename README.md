@@ -1,69 +1,90 @@
 # git-repo-scanner
 
-只读扫描本地多个目录/盘符下的 Git 仓库，按**同源（remote）**或**同名（仓库名）**分组，输出当前分支、相对线上分支的差距（ahead/behind）、HEAD、标签以及可选的本地未提交改动。支持终端表格与 JSON 输出，并可按仓库地址查找本地所有副本。
+只读扫描、对比、体检、统计本地 Git 仓库，支持 macOS / Linux / Windows。默认离线、不修改被扫描仓库、不自动 fetch；所有 remote 地址中的凭据自动脱敏。
 
-纯文件解析 `.git`（HEAD / config / packed-refs / refs）优先，尽量不启动 git 进程；只有确实需要计算版本差异、解析 annotated tag 或检查工作区改动时才调用 git。扫描过程**不修改仓库、不自动 fetch**。
+版本：`1.0.0`
 
-## 功能
+## 功能一览
 
-- 一次扫描多个根目录/盘符（如 `D:\project C:\`），结果合并成一张表、一份 JSON，同源副本会跨目录归为一组
-- 两种分组方式：`--group-by remote`（默认，按归一化 remote 地址同源分组，兼容 https/ssh/scp、大小写与 `.git` 后缀）和 `--group-by name`（按仓库同名分组，可用于对比 fork/镜像）
-- 仓库元信息：当前分支、HEAD commit 短哈希、指向 HEAD 的标签（含 annotated tag）、工作区未提交改动
-- 四种相对线上状态：`✓ 同步`、`↑ 领先 / ↓ 落后`、`⊘ 线上无此分支`、`◦ detached / 无 remote`
-- 异常仓库（空 `.git` / 损坏的 HEAD）显式标为 `✗ 读取失败`，不伪装成 detached
-- 无权限目录自动跳过，不中断全盘扫描
-- `--dirty` 检查工作区未提交改动（含未跟踪文件），适用于所有有效仓库
-- `--find <地址>` 按仓库地址宽松匹配本地副本，输出分支/HEAD/标签/差距/本地改动
-- 表格与 JSON 两种输出格式，`--json <路径>` 可写入指定文件
-- **远端地址中的凭据自动脱敏**：`https://user:token@host/...` 显示为 `https://***@host/...`，查询参数中的 token/key/password 等敏感字段值也替换为 `***`
+| 命令 | 作用 |
+| --- | --- |
+| `git-repo-scanner [scan]` | 扫描本地仓库，按同源 remote 或同名分组，输出分支、相对线上 Diff、HEAD、Tags、工作区改动；表格 / 脱敏 JSON |
+| `git-repo-scanner compare` | 按真实同源与本地提交图比较仓库与上游：`same` / `ahead` / `behind` / `diverged` / `unknown`，检测未推送提交、独有本地分支、上游缺失/过期、浅克隆、对象未共享 |
+| `git-repo-scanner doctor` | 只读风险评估（`low` / `medium` / `high` / `unknown`）：暂存/未暂存/未跟踪/忽略文件、stash、独有提交、子模块、共享 worktree、浅克隆等；证据不足标未知；**绝不自动清理** |
+| `git-repo-scanner size` | 磁盘占用统计，按 inode 去重共享 git 存储与硬链接；保守估算同源低风险重复副本的可释放空间 |
+| `git-repo-scanner --find <地址>` | 按同源地址查找本地所有副本 |
+
+通用能力：
+
+- 支持指定多个路径/盘符；`SEARCH_ROOT` 环境变量可提供默认扫描根目录
+- 支持嵌套仓库、裸仓（bare）、链接 worktree、子模块；不跟随符号链接（防循环/越界）；权限/IO 错误跳过并计数
+- `--format table|json`、`--json <路径>`、`--report <路径>`（脱敏 Markdown 报告）
+- 远端凭据脱敏：`https://user:token@host/...` → `https://***@host/...`；敏感查询参数值同样脱敏
+- 所有 git 调用设置 `GIT_OPTIONAL_LOCKS=0`，只读探测不刷新/写入 index
+- 纯文件解析 `.git` 优先，必要时才调用 git
 
 ## 安装
 
-### 方式一：下载预编译包（推荐）
+### 方式一：Homebrew（macOS / Linux）
 
-从 [GitHub Releases](https://github.com/Sunrisies/git-repo-scanner/releases) 下载对应平台的压缩包：
+Formula 维护在本仓库的 `Formula/git-repo-scanner.rb`；**不创建外部 tap 仓库**。可直接把本仓作为 tap：
+
+```bash
+brew tap Sunrisies/git-repo-scanner https://github.com/Sunrisies/git-repo-scanner
+brew install git-repo-scanner
+git-repo-scanner --version
+
+# 之后升级
+brew update
+brew upgrade git-repo-scanner
+```
+
+也可以直接安装本仓 Formula 文件：
+
+```bash
+brew install --formula ./Formula/git-repo-scanner.rb
+# 更新仓库后可重新安装以升级
+git pull && brew reinstall --formula ./Formula/git-repo-scanner.rb
+```
+
+> 推送 `v*` 标签发布时，Release workflow 会自动运行 `scripts/update-formula.sh` 并把最新版本/URL/SHA256 提交回 `master` 的 `Formula/git-repo-scanner.rb`；升级前先 `git pull` 或 `brew update`。公式当前指向最新已同步的发布版本，`v1.0.0` 发布后即可升级到 1.0.0。
+
+### 方式二：下载预编译包（推荐通用）
+
+从 [GitHub Releases](https://github.com/Sunrisies/git-repo-scanner/releases) 下载对应平台压缩包（压缩包内含 `git-repo-scanner` 可执行文件、`README.md`、`CHANGELOG.md`）：
 
 | 平台 | 文件示例 | 二进制 |
 | --- | --- | --- |
-| Linux x64 | `git-repo-scanner-<版本>-linux-x86_64.tar.gz` | `git-repo-scanner` |
-| macOS Intel | `git-repo-scanner-<版本>-macos-x86_64.tar.gz` | `git-repo-scanner` |
-| macOS Apple Silicon | `git-repo-scanner-<版本>-macos-aarch64.tar.gz` | `git-repo-scanner` |
-| Windows x64 | `git-repo-scanner-<版本>-windows-x86_64.zip` | `git-repo-scanner.exe` |
+| Linux x64 | `git-repo-scanner-<标签>-linux-x86_64.tar.gz` | `git-repo-scanner` |
+| macOS Intel | `git-repo-scanner-<标签>-macos-x86_64.tar.gz` | `git-repo-scanner` |
+| macOS Apple Silicon | `git-repo-scanner-<标签>-macos-aarch64.tar.gz` | `git-repo-scanner` |
+| Windows x64 | `git-repo-scanner-<标签>-windows-x86_64.zip` | `git-repo-scanner.exe` |
 
-每个压缩包都附带同名 `.sha256` 文件，Release 还提供汇总的 `SHA256SUMS`。
-
-**校验并解压（Linux）：**
+每个压缩包附带同名 `.sha256`，Release 同时提供汇总 `SHA256SUMS`。
 
 ```bash
-sha256sum -c git-repo-scanner-<版本>-linux-x86_64.tar.gz.sha256
-tar -xzf git-repo-scanner-<版本>-linux-x86_64.tar.gz
-sudo install -m 755 git-repo-scanner-<版本>-linux-x86_64/git-repo-scanner /usr/local/bin/
-git-repo-scanner --version
+# Linux：校验、解压、安装
+sha256sum -c git-repo-scanner-v1.0.0-linux-x86_64.tar.gz.sha256
+tar -xzf git-repo-scanner-v1.0.0-linux-x86_64.tar.gz
+sudo install -m 755 git-repo-scanner-v1.0.0-linux-x86_64/git-repo-scanner /usr/local/bin/
+
+# macOS：校验、解压、安装
+shasum -a 256 -c git-repo-scanner-v1.0.0-macos-aarch64.tar.gz.sha256
+tar -xzf git-repo-scanner-v1.0.0-macos-aarch64.tar.gz
+sudo install -m 755 git-repo-scanner-v1.0.0-macos-aarch64/git-repo-scanner /usr/local/bin/
 ```
 
-**校验并解压（macOS）：**
-
-```bash
-shasum -a 256 -c git-repo-scanner-<版本>-macos-aarch64.tar.gz.sha256
-tar -xzf git-repo-scanner-<版本>-macos-aarch64.tar.gz
-sudo install -m 755 git-repo-scanner-<版本>-macos-aarch64/git-repo-scanner /usr/local/bin/
-git-repo-scanner --version
-```
-
-**校验并解压（Windows PowerShell）：**
+Windows PowerShell：
 
 ```powershell
-Get-FileHash .\git-repo-scanner-<版本>-windows-x86_64.zip -Algorithm SHA256
-# 输出应与 .sha256 文件中哈希一致
-Expand-Archive .\git-repo-scanner-<版本>-windows-x86_64.zip -DestinationPath .
-.\git-repo-scanner-<版本>-windows-x86_64\git-repo-scanner.exe --version
+Get-FileHash .\git-repo-scanner-v1.0.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\git-repo-scanner-v1.0.0-windows-x86_64.zip -DestinationPath .
+.\git-repo-scanner-v1.0.0-windows-x86_64\git-repo-scanner.exe --version
 ```
 
-也可以把解压出的目录加入 `PATH` 后直接运行 `git-repo-scanner`。
+### 方式三：从源码构建
 
-### 方式二：从源码构建
-
-需要 Rust 1.85+（edition 2024）。
+需要 Rust 1.85+（edition 2024）：
 
 ```bash
 cargo build --release --locked
@@ -73,114 +94,107 @@ cargo build --release --locked
 ## 使用
 
 ```text
-git-repo-scanner [选项] [扫描根目录]...
+git-repo-scanner [scan] [选项] [扫描根目录]...
+git-repo-scanner compare [选项] [根目录]...
+git-repo-scanner doctor [选项] [根目录]...
+git-repo-scanner size [选项] [根目录]...
 git-repo-scanner --find <git地址> [扫描目录]...
 ```
 
-无参数或 `--help` / `-h` 显示帮助；`--version` / `-V` 显示版本号。
+无参数或 `--help` / `-h` 显示帮助；`--version` / `-V` 显示版本号（`1.0.0`）。
 
-### 参数
+### 通用参数
 
 | 参数 | 说明 |
 | --- | --- |
-| `[扫描根目录]...` | 可传多个；未传时取 `SEARCH_ROOT` 环境变量，否则取当前目录 |
-| `--dirty` | 检查所有有效仓库的工作区未提交改动（含未跟踪文件，精确但较慢） |
-| `--format <table\|json>` | 输出格式：`table`（默认，终端表格）或 `json`（打印 JSON 到 stdout） |
-| `--group-by <remote\|name>` | 分组方式：`remote`（默认，同源 remote）或 `name`（仓库同名） |
-| `--json <路径>` | 将 JSON 写入指定文件（表格模式未指定时默认写入当前目录 `repos-<目录名>.json`） |
-| `--find <地址>` | 按仓库地址宽松匹配（忽略协议前缀、凭据、大小写与尾部 `.git`）查询本地副本；默认同时检查本地改动 |
-| `--version`, `-V` | 显示版本号 |
-| `--help`, `-h` | 显示中文帮助 |
+| `[扫描根目录]...` | 可传多个；未传时取 `SEARCH_ROOT`，否则当前目录 |
+| `--format <table\|json>` | `table`（默认）或 `json`（脱敏 JSON 输出到 stdout） |
+| `--json <路径>` | 将脱敏 JSON 写入指定文件（表格 scan 未指定时默认 `repos-<目录名>.json`） |
+| `--report <路径>` | 导出脱敏 Markdown 报告（自动创建父目录，适用于 scan/find/compare/doctor/size） |
+| `--dirty` | scan 模式：检查所有有效仓库工作区未提交改动（含未跟踪文件） |
+| `--group-by <remote\|name>` | scan 分组：`remote`（默认，同源归一化）或 `name`（同名仓库） |
+| `--find <地址>` | 查找本地副本（忽略协议前缀、凭据、大小写、`.git`） |
+| `--version`, `-V` / `--help`, `-h` | 版本 / 帮助 |
 
-环境变量：`SEARCH_ROOT` 为默认扫描根目录（优先级高于当前目录）。
-
-### 示例
+### scan：扫描与分组
 
 ```bash
-# 扫描当前目录（输出表格 + 写入 repos-<目录名>.json）
 git-repo-scanner .
-
-# 同时扫描两个盘并检查本地改动
-git-repo-scanner --dirty D:\project C:\
-
-# JSON 输出到终端
-git-repo-scanner --format json /path/to/projects
-
-# 按仓库同名分组，JSON 写入指定文件
-git-repo-scanner --format json --group-by name --json out/repos.json ~/project
-
-# 查找某个仓库的所有本地副本
-git-repo-scanner --find github.com/foo/bar /path/to/projects
-
-# 查找结果输出 JSON
-git-repo-scanner --find git@github.com:foo/bar.git --format json /path/to/projects
+git-repo-scanner --dirty --format json --group-by name .
+git-repo-scanner --report report.md ~/projects
 ```
 
-### 表格输出
+表格列：`Branch`、`Diff`、`HEAD`、`Tags`、`本地改动`；组头为脱敏 remote（`--group-by name` 时显示 `同名：<name>` 并在路径行附带脱敏 remote）。状态：`✓ 同步`、`↑ 领先 / ↓ 落后`、`⊘ 线上无此分支`、`◦ detached / 无 remote`、`✗ 读取失败`。Diff 基于本地上次 fetch 缓存，不自动 fetch。
 
-```text
-   Branch  Diff     HEAD     Tags               本地改动
-https://***@github.com/foo/bar.git
-├─ D:/project/bar
-│  main    ✓ 同步   3f2a1b0  v1.2.0              干净
-└─ C:/work/bar
-   main    ↑1       9c8d7e6  —                   有改动
+### compare：真实同源 + 提交图比较
+
+```bash
+git-repo-scanner compare ~/projects
+git-repo-scanner compare --format json --report compare.md ~/projects
 ```
 
-（终端中会按状态着色：绿=同步/干净，黄=领先，红=落后/有改动，品红=分叉，灰=未检查/无法比较。）
+- 关系值：`same`（相同）、`ahead`（领先）、`behind`（落后）、`diverged`（分叉）、`unknown`（未知）
+- 真实同源：优先使用分支配置的 upstream（`branch.<name>.remote/merge`）；没有配置时若 `refs/remotes/origin/<branch>` 存在则回退比较并标记 `upstream_config_missing`；上游 remote 与主 remote 归一化地址不一致时标记 `stale`
+- 检测：未推送提交（本地所有分支相对全部 remote-tracking 引用的提交数与列表，列表最多 100 条并标记 truncated）、独有本地分支（无同名 remote-tracking 分支）、上游缺失/过期、浅克隆（`.git/shallow`，非相同 tip 保守标 `unknown`，未推送统计置 null）、同源副本对象未共享（objects 目录不同；worktree 共享 common dir 视为共享）
+- 默认离线：只使用本地对象与 remote-tracking 引用，不连接远端、不 fetch；无法判断远端服务器最新状态
+- 表格/JSON 展示每仓库路径、形态、分支、关系、ahead/behind、merge-base、未推送数量/示例提交、独有分支、上游状态、对象共享、局限列表
 
-- **Branch**：当前分支；detached HEAD 显示 `<detached>`，损坏仓库显示 `<异常>`
-- **Diff**：相对线上 origin/同名分支（或配置的上游分支）的差距，基于本地上次 `fetch` 的缓存，**不会自动 fetch**
-- **HEAD**：HEAD 指向的 commit 短哈希；detached 时也会显示
-- **Tags**：指向 HEAD 的标签，多个用逗号分隔；无标签显示 `—`
-- **本地改动**：仅在加 `--dirty` 时检查；红色=有改动，绿色=干净，灰色 `—`=未检查或无法检查
-- 同源分组的组头只显示一次脱敏后的 remote 地址；`--group-by name` 时组头显示 `同名：<name>`，每个副本路径后附带其脱敏 remote
+### doctor：保守只读风险体检
 
-状态图例：`✓ 同步=与线上一致  ↑=领先未push  ↓=落后需pull  ⊘=线上无此分支  ◦=无法比较  ✗=读取失败`。
-
-### JSON 输出
-
-全量扫描的 JSON 顶层是分组数组：
-
-```json
-[
-  {
-    "group_by": "remote",
-    "key": "github.com/foo/bar",
-    "name": "bar",
-    "remote_url": "https://***@github.com/foo/bar.git",
-    "repos": [
-      {
-        "path": "/path/to/bar",
-        "name": "bar",
-        "branch": "main",
-        "head": "3f2a1b0...（完整 commit SHA）",
-        "tags": ["v1.2.0"],
-        "status": "Synced",
-        "dirty": false,
-        "remote": "https://***@github.com/foo/bar.git"
-      }
-    ]
-  }
-]
+```bash
+git-repo-scanner doctor --dirty .          # --dirty 对 doctor 无额外影响，仍会检查
+git-repo-scanner doctor --format json --report doctor.md ~/projects
 ```
 
-- `status` 取值：`"Synced"`、`"Diverged"`（`{"Diverged":{"ahead":1,"behind":0}}`）、`"NoUpstream"`、`"Detached"`、`"NoRemote"`、`"Invalid"`
-- `dirty` 取值：`true`（有改动）、`false`（干净）、`null`（未加 `--dirty` 或无法检查）
-- `remote_url` / `remote` 均已脱敏，不会出现凭据
-- `--group-by name` 时组的 `remote_url` 为 `null`，每个 repo 仍带自己的脱敏 `remote`
+检查项（只读）：
 
-`--find` 的 JSON 结构：
+- 工作区：暂存（staged）、未暂存（unstaged）、未跟踪（untracked）、忽略文件（ignored）数量
+- stash 数量；独有/未推送提交；独有本地分支
+- 子模块（`.gitmodules` + `git submodule status --recursive`，记录 clean/uninitialized/modified/conflict）
+- 共享 worktree（`git worktree list --porcelain` 与扫描范围内共享 common git dir）
+- 浅克隆、detached HEAD、上游缺失/过期、裸仓等
 
-```json
-{
-  "address": "https://***@github.com/foo/bar.git",
-  "roots": ["/path/to/projects"],
-  "count": 2,
-  "skipped_dirs": 0,
-  "repos": [ /* 与上面 repos 元素同结构 */ ]
-}
+风险等级：`low`（低）/ `medium`（中）/ `high`（高）/ `unknown`（未知）。
+
+- 已知有风险因素：未提交改动、stash、独有提交、子模块、共享 worktree（高）；忽略文件、独有分支（仅引用）、detached、上游缺失/过期、裸仓（中）
+- 任一探测证据不足（仓库损坏、git 失败、浅克隆历史不完整等）→ 风险标 `unknown`，并给出 `unknown_reasons`
+- `read_only: true`、`auto_cleanup: false`：**工具绝不自动清理或修改任何文件**
+- 用户人工处理后可重新运行 `doctor` 复扫验证（同一命令重新评估，无需缓存）
+
+### size：磁盘占用、去重与可释放估算
+
+```bash
+git-repo-scanner size ~/projects
+git-repo-scanner size --format json --report size.md ~/projects
 ```
+
+- 统计文件大小（不含目录元数据），不跟随符号链接（循环链接安全）
+- `total_physical_bytes`：按文件身份（Unix `dev+inode`）全局去重，共享 git 存储（worktree common dir）与硬链接只计一次
+- `naive_total_bytes`：各仓库引用字节之和；`deduped_bytes`：两者差值
+- 每仓库：`referenced_bytes`、`worktree_bytes`、`git_bytes`、`unique_bytes`、`shared_bytes`、`hardlinked_files`、`shared_git_with`、`doctor_risk`
+- `reclaimable_bytes`（谨慎下限）：仅当同一真实同源组内存在至少 2 个 `doctor` 低风险副本时，保留一个，估算其余低风险副本的 `unique_bytes`；不包含共享/硬链接字节；不会自动删除任何东西
+- `complete`：存在权限/IO 错误、跳过目录或无法读取的仓库时为 `false`，并说明统计可能偏低
+- 非 Unix 平台无法按 inode 去重硬链接，会在 `limitations` 中说明
+
+### JSON 与报告导出
+
+- `scan --format json`：分组数组，每组含 `group_by`、`key`、`name`、`remote_url`、`repos`；repo 含 `path`、`name`、`kind`、`branch`、`head`、`tags`、`status`、`dirty`、`remote`
+- `compare --format json`：`command`、`version`、`offline`、`roots`、`skipped_dirs`、`summary`、`limitations`、`repos`（字段见上）
+- `doctor --format json`：`command`、`version`、`read_only`、`offline`、`auto_cleanup`、`summary`、`limitations`、`repos`
+- `size --format json`：`command`、`version`、`read_only`、`offline`、`summary`、`limitations`、`shared_git_storages`、`reclaimable_candidates`、`repos`
+- `--find --format json`：`{ address, roots, count, skipped_dirs, repos }`
+- 所有输出（终端表格、JSON、Markdown 报告）中的 remote 凭据与敏感查询参数均已脱敏为 `***`
+- `--report <路径>` 生成中文 Markdown 报告，包含汇总、仓库明细、局限说明与只读/不清理声明
+
+## 边界与安全
+
+- **嵌套仓库**：发现父仓库后仍继续扫描其工作树以发现嵌套仓库/子模块（跳过 `.git`）
+- **裸仓**：识别 `core.bare=true` 且含 HEAD/objects/refs 的目录，不进入其内部对象目录
+- **worktree / 子模块**：解析 `.git` 文件中的 `gitdir:` 与 `commondir`，共享 common git dir 的仓库在 size/compare/doctor 中正确关联
+- **权限错误**：无法读取的目录跳过并计入 `skipped_dirs`，不中断扫描；size 标 `complete=false`
+- **符号链接安全**：目录遍历与尺寸统计均不跟随符号链接（防止循环与越界）；`.git` 为符号链接时视为异常
+- **只读**：所有 git 探测设置 `GIT_OPTIONAL_LOCKS=0`；doctor 永不清理；size/compare 不写仓库
+- **离线局限**：不 fetch、不访问远端，无法确认远端最新状态；上游“过期”仅基于本地配置/引用/对象关系判断
 
 ## 开发与测试
 
@@ -188,31 +202,41 @@ https://***@github.com/foo/bar.git
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-targets
-cargo build --locked --release
+cargo build --locked --release # 注意：若设置 CARGO_TARGET_DIR 以该目录为准
+bash scripts/test-update-formula.sh
+ruby -c Formula/git-repo-scanner.rb
 ```
 
-测试包含各模块内的单元测试（地址脱敏/归一化、分组、参数解析、状态标签等）与 `tests/cli.rs` 中的端到端测试（真实 git 仓库、表格/JSON/分组/查找/--dirty/异常仓库/多根目录）。
+测试覆盖：17 个单元测试 + 14 个端到端集成测试（真实 git 仓库，覆盖 compare/doctor/size、嵌套/裸仓/worktree/子模块/权限/符号链接、只读复扫、硬链接与共享存储去重、脱敏与报告导出等）。
 
-## 代码结构
+### 代码结构
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/main.rs` | 程序入口，解析命令行并分发帮助/版本/执行 |
-| `src/cli.rs` | 选项解析、帮助/版本文本、默认根目录与状态图例 |
-| `src/app.rs` | 全量扫描/`--find` 流程编排、JSON 文件输出 |
-| `src/scan.rs` | 目录递归扫描、`.git` 纯文件解析、HEAD/标签/状态/工作区检测 |
-| `src/remote.rs` | 远端地址凭据脱敏、地址归一化、仓库名提取 |
-| `src/model.rs` | 数据结构与分支状态定义 |
-| `src/report.rs` | 同源/同名分组、排序与表格渲染 |
-| `tests/cli.rs` | 端到端 CLI 集成测试 |
+| `src/main.rs` | 入口与模块声明 |
+| `src/cli.rs` | 子命令与选项解析、帮助/版本、默认根目录 |
+| `src/app.rs` | 命令分发、scan/find 流程、JSON/报告写出 |
+| `src/scan.rs` | 仓库发现、`.git` 纯文件解析、HEAD/标签/状态/工作区、裸仓/worktree/子模块 |
+| `src/compare.rs` | 真实同源与提交图比较、未推送/独有分支/上游/浅克隆/对象共享检测 |
+| `src/doctor.rs` | 保守只读风险体检 |
+| `src/size.rs` | 磁盘统计、inode 去重、可释放估算 |
+| `src/remote.rs` | 凭据脱敏、地址归一化、仓库名 |
+| `src/model.rs` | 数据结构与分支状态 |
+| `src/report.rs` | 同源/同名分组、表格与 scan Markdown 报告 |
+| `src/gitcmd.rs` | 统一只读 git 子进程调用（`GIT_OPTIONAL_LOCKS=0`） |
+| `tests/cli.rs` / `tests/v1.rs` | 端到端 CLI 集成测试 |
+| `scripts/update-formula.sh` | 根据发布校验和生成/同步 Homebrew Formula |
+| `scripts/test-update-formula.sh` | Formula 同步脚本离线自测 |
+| `Formula/git-repo-scanner.rb` | 本仓 Homebrew Formula（由 release workflow 同步） |
+| `CHANGELOG.md` | 中文变更日志 |
 
-## 发布与 CI
+## CI 与发布
 
-- **PR/主分支 CI**（`.github/workflows/ci.yml`）：`pull_request` 与推送到 `master` 时运行，包含格式检查、Clippy、测试、release 构建，以及 Ubuntu / macOS / Windows 三平台构建；权限仅 `contents: read`。
-- **版本发布/手动打包**（`.github/workflows/release.yml`）：
-  - 推送 `v*` 标签：自动构建 4 个平台并发布 GitHub Release，附件包含独立 CLI 压缩包、各自的 `.sha256` 以及汇总 `SHA256SUMS`。
-  - 手动触发（`workflow_dispatch`）：只构建并上传 artifacts（不创建 Release），可在对应 run 页面下载；可选 `version` 输入，留空时包名为 `manual-<短SHA>`。
-  - 最小权限：workflow 顶层与 build 任务仅 `contents: read`，只有标签触发的 release 任务拥有 `contents: write`。
+- **CI**（`.github/workflows/ci.yml`）：`pull_request` 与 `master` 推送触发，运行 fmt、clippy `-D warnings`、全部测试、Formula 脚本自测、Formula 语法校验、release 构建及 Ubuntu / macOS / Windows 三平台构建；权限仅 `contents: read`。
+- **Build Release**（`.github/workflows/release.yml`）：
+  - 推送 `v*` 标签：构建 Linux x64、macOS Intel/Apple Silicon、Windows x64 四个独立压缩包（含二进制、`README.md`、`CHANGELOG.md`）与 `.sha256`，生成 `SHA256SUMS`，发布 GitHub Release；随后运行 `scripts/update-formula.sh` 同步本仓 `Formula/git-repo-scanner.rb` 并提交推回 `master`
+  - 手动触发（`workflow_dispatch`）：只构建并上传 artifacts（不发布 Release、不同步 Formula），可填 `version` 输入（如 `v1.0.0` 用于发布演练）
+  - 最小权限：workflow 顶层与 build 任务 `contents: read`，仅 release 任务 `contents: write`
 
 | 任务 | Runner | Rust target | 压缩包 |
 | --- | --- | --- | --- |
@@ -221,11 +245,16 @@ cargo build --locked --release
 | `macos-aarch64` | `macos-15` | `aarch64-apple-darwin` | `.tar.gz` |
 | `windows-x86_64` | `windows-latest` | `x86_64-pc-windows-msvc` | `.zip` |
 
-维护者发布步骤（PR 合并后）：
+### 维护者发布步骤（PR 合并后）
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git checkout master && git pull
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
-推送标签后等待 `Build Release` workflow 完成即可在 Releases 页面看到对应版本与校验文件。
+随后 `Build Release` 会自动：构建 4 平台产物 → 发布 GitHub Release 与校验文件 → 同步 `Formula/git-repo-scanner.rb` 到 `master`。发布后验证：
+
+1. Release 资产包含 4 个压缩包、4 个 `.sha256` 与 `SHA256SUMS`，校验全部通过
+2. `Formula/git-repo-scanner.rb` 已更新为 `1.0.0` 与新的 URL/SHA256
+3. `brew update && brew upgrade git-repo-scanner` 升级到 `1.0.0`（或新环境 `brew tap ... && brew install`）
