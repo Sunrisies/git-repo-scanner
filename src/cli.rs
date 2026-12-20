@@ -7,6 +7,25 @@ pub(crate) enum OutputFormat {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandKind {
+    Scan,
+    Compare,
+    Doctor,
+    Size,
+}
+
+impl CommandKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            CommandKind::Scan => "scan",
+            CommandKind::Compare => "compare",
+            CommandKind::Doctor => "doctor",
+            CommandKind::Size => "size",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GroupBy {
     Remote,
     Name,
@@ -23,9 +42,11 @@ impl GroupBy {
 
 #[derive(Debug)]
 pub(crate) struct Options {
+    pub(crate) command: CommandKind,
     pub(crate) roots: Vec<String>,
     pub(crate) check_dirty: bool,
     pub(crate) json_path: Option<String>,
+    pub(crate) report_path: Option<String>,
     pub(crate) format: OutputFormat,
     pub(crate) group_by: GroupBy,
     pub(crate) find: Option<String>,
@@ -44,15 +65,18 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     }
 
     let mut opts = Options {
+        command: CommandKind::Scan,
         roots: Vec::new(),
         check_dirty: false,
         json_path: None,
+        report_path: None,
         format: OutputFormat::Table,
         group_by: GroupBy::Remote,
         find: None,
     };
     let mut i = 0;
     let mut positional_only = false;
+    let mut command_decided = false;
     while i < args.len() {
         let a = &args[i];
         if positional_only {
@@ -74,6 +98,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             "--json" => {
                 opts.json_path = Some(take_value(args, &mut i, "--json")?);
             }
+            "--report" => {
+                opts.report_path = Some(take_value(args, &mut i, "--report")?);
+            }
             "--format" => {
                 let v = take_value(args, &mut i, "--format")?;
                 opts.format = parse_format(&v)?;
@@ -87,6 +114,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             }
             s if s.starts_with("--json=") => {
                 opts.json_path = Some(non_empty_value(s, "--json=", "--json")?);
+                i += 1;
+            }
+            s if s.starts_with("--report=") => {
+                opts.report_path = Some(non_empty_value(s, "--report=", "--report")?);
                 i += 1;
             }
             s if s.starts_with("--format=") => {
@@ -107,6 +138,31 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 return Err(format!("未知参数：{s}（试试 --help）"));
             }
             _ => {
+                if !command_decided && opts.roots.is_empty() {
+                    command_decided = true;
+                    match a.as_str() {
+                        "scan" => {
+                            i += 1;
+                            continue;
+                        }
+                        "compare" => {
+                            opts.command = CommandKind::Compare;
+                            i += 1;
+                            continue;
+                        }
+                        "doctor" => {
+                            opts.command = CommandKind::Doctor;
+                            i += 1;
+                            continue;
+                        }
+                        "size" => {
+                            opts.command = CommandKind::Size;
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 opts.roots.push(a.clone());
                 i += 1;
             }
@@ -115,6 +171,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
 
     if opts.roots.is_empty() {
         opts.roots.push(default_root());
+    }
+    if opts.find.is_some() && opts.command != CommandKind::Scan {
+        return Err("--find 仅用于默认扫描命令（试试 --help）".into());
     }
     Ok(ParseOutcome::Run(opts))
 }
@@ -187,49 +246,68 @@ pub(crate) fn print_version() {
 
 /// 打印中文帮助信息
 pub(crate) fn print_help() {
-    println!("git-repo-scanner — 扫描本地 git 仓库并按线上分支状态汇总\n");
+    println!("git-repo-scanner — 只读扫描/对比/体检/空间统计本地 Git 仓库\n");
     println!("用法：");
     println!(
-        "  git-repo-scanner [选项] [扫描根目录]...        全量扫描，按同源/同名分组输出（可传多个盘/目录）"
+        "  git-repo-scanner [scan] [选项] [扫描根目录]...   扫描并按同源/同名分组输出表格/JSON"
     );
-    println!("  git-repo-scanner --find <git地址> [扫描目录]...  查询某仓库在本地有哪些副本\n");
-    println!("参数：");
+    println!(
+        "  git-repo-scanner compare [选项] [根目录]...      按真实同源与提交图比较本地仓库与上游"
+    );
+    println!(
+        "  git-repo-scanner doctor [选项] [根目录]...       保守评估数据丢失风险（只读，绝不清理）"
+    );
+    println!(
+        "  git-repo-scanner size [选项] [根目录]...         统计磁盘占用、去重共享/硬链接与可释放估算"
+    );
+    println!("  git-repo-scanner --find <地址> [扫描目录]...     查询某仓库在本地有哪些副本\n");
+    println!("通用选项：");
     println!(
         "  [扫描根目录]          可传多个（如 D:\\project C:\\），默认当前目录（可用 SEARCH_ROOT 覆盖）"
     );
-    println!("  --dirty               检查工作区未提交改动（含未跟踪文件，精确但较慢，默认关闭）");
     println!(
-        "  --format <table|json> 输出格式：table（默认，终端表格）或 json（打印 JSON 到 stdout）"
+        "  --format <table|json> 输出格式：table（默认，终端表格）或 json（打印脱敏 JSON 到 stdout）"
     );
     println!(
-        "  --group-by <remote|name> 分组方式：remote（默认，同源地址归一化分组）或 name（同名仓库分组）"
+        "  --json <路径>         将脱敏 JSON 写入指定文件（表格扫描默认 repos-<目录名>.json）"
     );
-    println!(
-        "  --json <路径>         将 JSON 写入指定文件（表格模式默认写入 repos-<目录名>.json）"
-    );
-    println!(
-        "  --find <地址>         按仓库地址宽松匹配（ssh/https/scp 形式、大小写、尾部 .git 均可兼容）"
-    );
+    println!("  --report <路径>       导出脱敏 Markdown 报告（自动创建父目录）");
+    println!("  --dirty               扫描模式：检查所有有效仓库工作区未提交改动");
+    println!("  --group-by <remote|name> 扫描分组：remote（默认同源）或 name（同名）");
+    println!("  --find <地址>         按同源地址宽松匹配本地副本（凭据/协议/大小写/.git 忽略）");
     println!("  --version, -V         显示版本号");
     println!("  --help, -h            显示本帮助\n");
+    println!("命令说明：");
+    println!(
+        "  compare  输出每仓库与真实同源上游的关系：same（相同）/ahead（领先）/behind（落后）/"
+    );
+    println!(
+        "           diverged（分叉）/unknown（未知），并检测未推送提交、独有本地分支、上游缺失/过期、"
+    );
+    println!(
+        "           浅克隆与同源副本对象未共享；默认离线，仅使用本地已有对象与 remote-tracking 引用。"
+    );
+    println!(
+        "  doctor   只读检查暂存/未暂存/未跟踪/忽略文件、stash、独有提交、子模块、共享 worktree 等，"
+    );
+    println!(
+        "           保守给出 low/medium/high/unknown 风险；证据不足标 unknown；不执行任何清理。"
+    );
+    println!(
+        "  size     统计磁盘占用：去重共享 git 存储与硬链接，给出同源低风险副本的可释放空间保守估算。"
+    );
+    println!("  scan     原有扫描功能：分支/Diff/HEAD/Tags/工作区改动，同源或同名分组。\n");
     println!("环境变量：");
     println!("  SEARCH_ROOT     默认扫描根目录（优先级高于当前目录）\n");
     println!("示例：");
     println!("  git-repo-scanner .");
-    println!("  git-repo-scanner --dirty D:\\project C:\\");
-    println!("  git-repo-scanner --format json --group-by name .");
+    println!("  git-repo-scanner --dirty --format json --group-by name .");
+    println!("  git-repo-scanner compare --report compare.md ~/project");
+    println!("  git-repo-scanner doctor --dirty --format json .");
+    println!("  git-repo-scanner size --report size.md .");
     println!("  git-repo-scanner --find github.com/foo/bar D:/project\n");
     println!("状态符号：{}\n", status_legend());
-    println!("输出字段：");
-    println!("  Branch  当前分支（detached 显示 <detached>，异常仓库显示 <异常>）");
-    println!(
-        "  Diff    相对线上 origin/同名分支的差距（↑ 领先 / ↓ 落后），基于本地上次 fetch 的缓存，不自动 fetch"
-    );
-    println!("  HEAD    HEAD 指向的 commit 短哈希");
-    println!("  Tags    指向 HEAD 的标签（多个用逗号分隔）");
-    println!("  本地改动：加 --dirty 时检查；有改动=红  干净=绿  —=未检查/无法检查");
-    println!("  凭据：remote 地址中的 userinfo/token 等会自动脱敏为 ***");
-    println!("  分组：默认按同源 remote 分组；--group-by name 按仓库同名分组");
+    println!("注意：所有命令默认只读、离线、不自动 fetch；remote 地址中的凭据自动脱敏为 ***。");
 }
 
 /// 各状态的中文含义（供 find 说明复用）

@@ -38,6 +38,12 @@ jobs:
       - name: Run tests
         run: cargo test --locked --all-targets
 
+      - name: Test Homebrew formula sync script
+        run: bash scripts/test-update-formula.sh
+
+      - name: Validate checked-in Homebrew formula syntax
+        run: ruby -c Formula/git-repo-scanner.rb
+
       - name: Build release
         run: cargo build --locked --release
 

@@ -258,6 +258,52 @@ pub(crate) fn dirty_label(dirty: Option<bool>) -> String {
     }
 }
 
+/// 生成扫描结果的脱敏 Markdown 报告。
+pub(crate) fn markdown_report(groups: &[RepoGroup], group_by: GroupBy) -> String {
+    let mut out = String::new();
+    out.push_str("# git-repo-scanner scan 报告\n\n");
+    out.push_str(&format!(
+        "- 版本：`{}`\n- 分组方式：{}\n- 分组数：{}\n- 仓库数：{}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        group_by.as_str(),
+        groups.len(),
+        groups.iter().map(|g| g.repos.len()).sum::<usize>()
+    ));
+    out.push_str("| 分组 | 仓库 | 形态 | 分支 | 状态 | HEAD | Tags | 本地改动 | 远端（脱敏） |\n");
+    out.push_str("| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+    for g in groups {
+        let title = match group_by {
+            GroupBy::Remote => g.remote_url.clone().unwrap_or_else(|| "<无 remote>".into()),
+            GroupBy::Name => format!("同名：{}", g.name),
+        };
+        for r in &g.repos {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+                md_cell(&title),
+                md_cell(&r.path.display().to_string()),
+                match r.kind {
+                    crate::model::RepoKind::Normal => "normal",
+                    crate::model::RepoKind::Bare => "bare",
+                    crate::model::RepoKind::Worktree => "worktree",
+                    crate::model::RepoKind::Submodule => "submodule",
+                },
+                md_cell(&branch_label(&r.branch, &r.status)),
+                md_cell(&r.status.label()),
+                md_cell(&short_head(&r.head)),
+                md_cell(&tags_label(&r.tags)),
+                md_cell(&dirty_label(r.dirty)),
+                md_cell(r.remote.as_deref().unwrap_or("<无 remote>"))
+            ));
+        }
+    }
+    out.push_str("\n> 所有 remote 地址中的凭据均已脱敏为 `***`；Diff 基于本地上次 fetch 的缓存，不自动 fetch。\n");
+    out
+}
+
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace('\n', " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +315,7 @@ mod tests {
         RepoInfo {
             path: PathBuf::from(path),
             name: name.to_string(),
+            kind: crate::model::RepoKind::Normal,
             branch: branch.map(str::to_string),
             head: Some("0123456789abcdef0123456789abcdef01234567".into()),
             tags: vec![],

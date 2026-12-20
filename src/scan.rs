@@ -1,10 +1,9 @@
 // 扫描与仓库元信息解析：优先纯文件读取 .git，必要时才调用 git。
 
-use crate::model::{BranchStatus, RepoInfo};
+use crate::model::{BranchStatus, RepoInfo, RepoKind};
 use crate::remote::{repo_name_from_remote, sanitize_remote_url};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,80 +20,215 @@ pub(crate) fn skipped_dirs() -> usize {
     SKIPPED_DIRS.load(Ordering::Relaxed)
 }
 
-pub(crate) fn find_repos(root: &Path, marker: &OsStr) -> Vec<PathBuf> {
-    let entries = match fs::read_dir(root) {
+fn skip_dir() {
+    SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 单个仓库的完整解析结果（含 git 目录与对象存储信息，供 compare/doctor/size 复用）。
+#[derive(Debug, Clone)]
+pub(crate) struct RepoDetails {
+    pub(crate) info: RepoInfo,
+    pub(crate) kind: RepoKind,
+    pub(crate) git_dir: PathBuf,
+    pub(crate) common_dir: PathBuf,
+    pub(crate) worktree_root: Option<PathBuf>,
+    pub(crate) shallow: bool,
+    pub(crate) object_dir: PathBuf,
+    pub(crate) alternates: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UpstreamConfig {
+    pub(crate) remote: String,
+    pub(crate) merge: String,
+    pub(crate) tracking_ref: String,
+}
+
+/// 递归发现目录下的 Git 仓库：
+/// - 普通仓库（含 `.git` 目录）
+/// - 裸仓（目录本身含 HEAD/objects/refs 且 core.bare=true）
+/// - worktree / 子模块（`.git` 文件指向 gitdir）
+/// - 嵌套仓库：发现父仓库后仍继续进入工作树子目录（跳过 `.git`、不跟随符号链接）
+/// - 不进入裸仓内部 objects/refs；权限/IO 错误只计数不中断；符号链接一律不跟随。
+pub(crate) fn discover_repos(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    visit_dir(root, &mut out);
+    out
+}
+
+fn visit_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    let dot_git = dir.join(".git");
+    let dot_git_type = fs::symlink_metadata(&dot_git).map(|m| m.file_type()).ok();
+    let has_git = dot_git_type
+        .map(|ft| ft.is_dir() || ft.is_file())
+        .unwrap_or(false);
+    let bare = !has_git && is_bare_repo_dir(dir);
+    if has_git || bare {
+        out.push(dir.to_path_buf());
+    }
+    if bare {
+        return; // 裸仓内部不是工作树，不再递归
+    }
+
+    let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => {
-            SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
-            return Vec::new();
+            skip_dir();
+            return;
         }
     };
-
-    let mut has_marker = false;
     let mut subdirs = Vec::new();
-
     for res in entries {
         let entry = match res {
             Ok(e) => e,
             Err(_) => {
-                SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
+                skip_dir();
                 continue;
             }
         };
         let ft = match entry.file_type() {
             Ok(f) => f,
             Err(_) => {
-                SKIPPED_DIRS.fetch_add(1, Ordering::Relaxed);
+                skip_dir();
                 continue;
             }
         };
+        if ft.is_symlink() {
+            continue; // 不跟随符号链接，避免循环与越界
+        }
         if ft.is_dir() {
-            if entry.file_name() == marker {
-                has_marker = true;
-            } else {
-                subdirs.push(entry.path());
+            if entry.file_name() == ".git" {
+                continue;
             }
+            subdirs.push(entry.path());
         }
     }
 
-    // 当前目录命中，保留它，不再向下
-    if has_marker {
-        return vec![root.to_path_buf()];
+    if subdirs.is_empty() {
+        return;
     }
-
-    // 没命中才并行递归（递归内部已吞掉错误，不再向外传播）
     let results: Vec<Vec<PathBuf>> = subdirs
         .par_iter()
-        .map(|sub| find_repos(sub, marker))
+        .map(|sub| {
+            let mut v = Vec::new();
+            visit_dir(sub, &mut v);
+            v
+        })
         .collect();
-
-    let mut out = Vec::new();
     for r in results {
         out.extend(r);
     }
-    out
 }
 
-/// 解析 .git 实际路径：普通仓库是目录；worktree/submodule 下 .git 是文件（gitdir: ...）。
-/// 返回 None 表示 .git 既不是目录也不是可解析的文件——仓库损坏/权限异常，应显式报告而非当成 detached。
-fn git_dir_of(repo: &Path) -> Option<PathBuf> {
-    let dot_git = repo.join(".git");
-    if dot_git.is_dir() {
-        return Some(dot_git);
+/// 多根目录并行扫描并合并仓库路径。
+pub(crate) fn discover_in_roots(roots: &[String]) -> Vec<PathBuf> {
+    let per_root: Vec<Vec<PathBuf>> = roots
+        .par_iter()
+        .map(|r| discover_repos(Path::new(r)))
+        .collect();
+    let mut repos = Vec::new();
+    for r in per_root {
+        repos.extend(r);
     }
-    if dot_git.is_file() {
-        if let Ok(s) = fs::read_to_string(&dot_git) {
-            if let Some(p) = s.strip_prefix("gitdir:") {
-                let p = p.trim();
-                let pb = PathBuf::from(p);
-                let resolved = if pb.is_absolute() { pb } else { repo.join(pb) };
-                return Some(resolved);
+    repos
+}
+
+/// 判断目录本身是否是一个裸仓（HEAD + objects + refs + config 中 core.bare=true）。
+pub(crate) fn is_bare_repo_dir(dir: &Path) -> bool {
+    if !dir.join("HEAD").is_file() || !dir.join("objects").is_dir() || !dir.join("refs").is_dir() {
+        return false;
+    }
+    match fs::read_to_string(dir.join("config")) {
+        Ok(cfg) => config_is_bare(&cfg),
+        Err(_) => false,
+    }
+}
+
+fn config_is_bare(config: &str) -> bool {
+    let mut in_core = false;
+    for line in config.lines() {
+        let line = line.trim();
+        if let Some(inner) = line.strip_prefix('[') {
+            if let Some(name) = inner.strip_suffix(']') {
+                in_core = name.trim().eq_ignore_ascii_case("core");
+            } else {
+                in_core = false;
+            }
+            continue;
+        }
+        if in_core {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("bare") {
+                    return v.trim().eq_ignore_ascii_case("true");
+                }
             }
         }
-        // .git 是文件但内容不是 gitdir: 指向，仍当异常
+    }
+    false
+}
+
+/// 解析 .git 文件内容（gitdir: ...）为实际 git 目录。
+fn parse_gitdir_file(repo: &Path) -> Option<PathBuf> {
+    let s = fs::read_to_string(repo.join(".git")).ok()?;
+    let p = s.strip_prefix("gitdir:")?.trim();
+    if p.is_empty() {
         return None;
     }
-    None
+    let pb = PathBuf::from(p);
+    let resolved = if pb.is_absolute() { pb } else { repo.join(pb) };
+    Some(resolved.canonicalize().unwrap_or(resolved))
+}
+
+struct RepoPaths {
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+    kind: RepoKind,
+    worktree_root: Option<PathBuf>,
+}
+
+fn resolve_repo_paths(dir: &Path) -> Option<RepoPaths> {
+    let dot_git = dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok();
+    match meta {
+        Some(m) if m.file_type().is_symlink() => None, // 不信任 .git 符号链接
+        Some(m) if m.file_type().is_dir() => {
+            let git_dir = dot_git;
+            let common_dir = common_git_dir(&git_dir);
+            Some(RepoPaths {
+                git_dir,
+                common_dir,
+                kind: RepoKind::Normal,
+                worktree_root: Some(dir.to_path_buf()),
+            })
+        }
+        Some(m) if m.file_type().is_file() => {
+            let git_dir = parse_gitdir_file(dir)?;
+            let kind = if git_dir.join("commondir").is_file() {
+                RepoKind::Worktree
+            } else {
+                RepoKind::Submodule
+            };
+            let common_dir = common_git_dir(&git_dir);
+            Some(RepoPaths {
+                git_dir,
+                common_dir,
+                kind,
+                worktree_root: Some(dir.to_path_buf()),
+            })
+        }
+        _ => {
+            if is_bare_repo_dir(dir) {
+                Some(RepoPaths {
+                    git_dir: dir.to_path_buf(),
+                    common_dir: dir.to_path_buf(),
+                    kind: RepoKind::Bare,
+                    worktree_root: None,
+                })
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// worktree 的 gitdir 里有 commondir 文件指向共享的 main .git 目录；
@@ -129,7 +263,6 @@ fn head_is_valid(git_dir: &Path) -> bool {
 }
 
 /// 从 .git/HEAD 读当前分支名（纯文件，0 次 git 启动）。
-/// HEAD = "ref: refs/heads/main" → Some("main")；若为 commit hash → detached → None
 fn branch_from_head(git_dir: &Path) -> Option<String> {
     let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
@@ -152,45 +285,58 @@ fn resolve_head(git_dir: &Path, common_dir: &Path, branch: &Option<String>) -> O
         .and_then(|b| read_ref_commit(git_dir, common_dir, &format!("refs/heads/{b}")))
 }
 
-/// 从 .git/config 读 fetch URL（优先 origin，否则第一个 remote）。
-fn remote_url_from_config(git_dir: &Path) -> Option<String> {
-    let config = fs::read_to_string(git_dir.join("config")).ok()?;
-    let mut first: Option<String> = None;
+fn remote_urls_from_config(git_dir: &Path) -> Vec<(String, String)> {
+    let Ok(config) = fs::read_to_string(git_dir.join("config")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut current_remote: Option<String> = None;
-
     for line in config.lines() {
         let line = line.trim();
         if let Some(inner) = line.strip_prefix("[remote ") {
-            // [remote "origin"]
             current_remote = inner
                 .strip_suffix(']')
                 .map(|s| s.trim().trim_matches('"').to_string());
             continue;
         }
         if line.starts_with('[') {
-            current_remote = None; // 离开 remote 段
+            current_remote = None;
             continue;
         }
         if let Some(remote) = &current_remote {
             if let Some((k, v)) = line.split_once('=') {
                 if k.trim() == "url" {
                     let url = v.trim().to_string();
-                    if remote == "origin" {
-                        return Some(url);
-                    }
-                    if first.is_none() {
-                        first = Some(url);
+                    if !out.iter().any(|(name, _)| name == remote) {
+                        out.push((remote.clone(), url));
                     }
                 }
             }
         }
     }
-    first
+    out
 }
 
-/// 从 .git/config 的 [branch "<name>"] 段读真实 upstream ref（remote + merge）。
-/// 例：cloud 分支段 `remote = origin`、`merge = refs/heads/main` → "refs/remotes/origin/main"。
-fn upstream_ref_from_config(git_dir: &Path, branch: &str) -> Option<String> {
+/// 从 .git/config 读 fetch URL（优先 origin，否则第一个 remote）。
+pub(crate) fn remote_url_from_config(git_dir: &Path) -> Option<String> {
+    let remotes = remote_urls_from_config(git_dir);
+    remotes
+        .iter()
+        .find(|(name, _)| name == "origin")
+        .map(|(_, url)| url.clone())
+        .or_else(|| remotes.first().map(|(_, url)| url.clone()))
+}
+
+/// 按 remote 名读取配置中的 URL。
+pub(crate) fn remote_url_for(git_dir: &Path, remote: &str) -> Option<String> {
+    remote_urls_from_config(git_dir)
+        .into_iter()
+        .find(|(name, _)| name == remote)
+        .map(|(_, url)| url)
+}
+
+/// 从 .git/config 的 [branch "<name>"] 段读真实 upstream 配置（remote + merge + tracking ref）。
+pub(crate) fn upstream_config(git_dir: &Path, branch: &str) -> Option<UpstreamConfig> {
     let config = fs::read_to_string(git_dir.join("config")).ok()?;
     let mut in_target = false;
     let mut remote: Option<String> = None;
@@ -199,7 +345,6 @@ fn upstream_ref_from_config(git_dir: &Path, branch: &str) -> Option<String> {
     for line in config.lines() {
         let line = line.trim();
         if let Some(inner) = line.strip_prefix("[branch ") {
-            // 只在目标分支段内收集，其余 [branch ...] 段不重置 remote/merge
             let name = inner
                 .strip_suffix(']')
                 .map(|s| s.trim().trim_matches('"').to_string());
@@ -225,7 +370,16 @@ fn upstream_ref_from_config(git_dir: &Path, branch: &str) -> Option<String> {
     let remote = remote?;
     let merge = merge?;
     let merge_branch = merge.strip_prefix("refs/heads/").unwrap_or(&merge);
-    Some(format!("refs/remotes/{remote}/{merge_branch}"))
+    let tracking_ref = format!("refs/remotes/{remote}/{merge_branch}");
+    Some(UpstreamConfig {
+        remote,
+        merge,
+        tracking_ref,
+    })
+}
+
+fn upstream_ref_from_config(git_dir: &Path, branch: &str) -> Option<String> {
+    upstream_config(git_dir, branch).map(|c| c.tracking_ref)
 }
 
 fn read_ref_file(base: &Path, ref_name: &str) -> Option<String> {
@@ -256,7 +410,7 @@ fn packed_ref_commit(base: &Path, ref_name: &str) -> Option<String> {
 }
 
 /// 纯文件读一个 ref 的 commit（.git/<ref_name>，或查 packed-refs）。
-fn read_ref_commit(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<String> {
+pub(crate) fn read_ref_commit(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<String> {
     read_ref_file(git_dir, ref_name)
         .or_else(|| {
             if git_dir != common_dir {
@@ -276,8 +430,7 @@ fn read_ref_commit(git_dir: &Path, common_dir: &Path, ref_name: &str) -> Option<
 }
 
 /// 纯文件判断一个 ref 是否本地存在（loose 文件，或 packed-refs 里有一行）。
-/// 用于避免对「线上无此分支 / 未 fetch」的仓库白起一次 git 进程。
-fn ref_exists(git_dir: &Path, common_dir: &Path, ref_name: &str) -> bool {
+pub(crate) fn ref_exists(git_dir: &Path, common_dir: &Path, ref_name: &str) -> bool {
     if git_dir.join(ref_name).is_file() || common_dir.join(ref_name).is_file() {
         return true;
     }
@@ -300,11 +453,10 @@ fn ref_exists(git_dir: &Path, common_dir: &Path, ref_name: &str) -> bool {
 }
 
 /// 一次 `git rev-list --left-right --count HEAD...<upstream_ref>` 拿 ahead/behind。
-/// upstream_ref 由纯文件解析得到（真实上游，非假设同名），如 "refs/remotes/origin/main"。
-/// 解析失败（无 upstream 配置）时回退 `origin/<branch>`；都没有则 None（线上无此分支）。
 fn ahead_behind(dir: &Path, branch: &str, upstream_ref: &str) -> Option<(u32, u32)> {
     let try_rev = |spec: &str| -> Option<(u32, u32)> {
         let output = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(dir)
             .arg("rev-list")
@@ -430,6 +582,7 @@ fn tags_at_head(git_dir: &Path, common_dir: &Path, repo_dir: &Path, head: &str) 
 
     if has_unresolved_loose {
         if let Ok(output) = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(repo_dir)
             .arg("tag")
@@ -451,54 +604,81 @@ fn tags_at_head(git_dir: &Path, common_dir: &Path, repo_dir: &Path, head: &str) 
     tags.into_iter().collect()
 }
 
-/// 读取仓库信息：分支/HEAD/标签/remote/upstream 全走纯文件（0 次 git）。
-/// ahead/behind 优先纯文件 commit 比对（同步仓库直接跳过 git），
-/// 只有确实有差异 / 无法纯文件判定的仓库才走一次 rev-list。
-/// check_dirty 时对所有有效仓库检查工作区未提交改动。
-pub(crate) fn read_repo_info(dir: &Path, check_dirty: bool) -> RepoInfo {
+fn alternates_of(object_dir: &Path) -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string(object_dir.join("info/alternates")) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|line| {
+            let p = PathBuf::from(line);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                object_dir.join(p)
+            };
+            resolved.canonicalize().unwrap_or(resolved)
+        })
+        .collect()
+}
+
+fn invalid_details(dir: &Path, dir_name: String) -> RepoDetails {
+    let dot_git = dir.join(".git");
+    RepoDetails {
+        info: RepoInfo {
+            path: dir.to_path_buf(),
+            name: dir_name,
+            kind: RepoKind::Normal,
+            branch: None,
+            head: None,
+            tags: Vec::new(),
+            status: BranchStatus::Invalid,
+            dirty: None,
+            remote: None,
+        },
+        kind: RepoKind::Normal,
+        git_dir: dot_git.clone(),
+        common_dir: dot_git.clone(),
+        worktree_root: None,
+        shallow: false,
+        object_dir: dot_git.join("objects"),
+        alternates: Vec::new(),
+    }
+}
+
+/// 读取仓库完整信息（分支/HEAD/标签/remote/upstream 优先纯文件；必要时调用 git）。
+pub(crate) fn read_repo_details(dir: &Path, check_dirty: bool) -> RepoDetails {
     let dir_name = dir
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| dir.display().to_string());
 
-    let Some(git_dir) = git_dir_of(dir) else {
-        // .git 存在（扫描时命中）但解析不到真实 git 目录：损坏/权限异常，显式报告
-        return RepoInfo {
-            path: dir.to_path_buf(),
-            name: dir_name,
-            branch: None,
-            head: None,
-            tags: Vec::new(),
-            status: BranchStatus::Invalid,
-            dirty: None,
-            remote: None,
-        };
+    let Some(paths) = resolve_repo_paths(dir) else {
+        return invalid_details(dir, dir_name);
     };
+
     // .git 目录存在但 HEAD 缺失/内容非法（空 .git / 损坏仓库），不能伪装成 detached
-    if !head_is_valid(&git_dir) {
-        return RepoInfo {
-            path: dir.to_path_buf(),
-            name: dir_name,
-            branch: None,
-            head: None,
-            tags: Vec::new(),
-            status: BranchStatus::Invalid,
-            dirty: None,
-            remote: None,
-        };
+    if !head_is_valid(&paths.git_dir) {
+        let mut details = invalid_details(dir, dir_name);
+        details.kind = paths.kind;
+        details.git_dir = paths.git_dir;
+        details.common_dir = paths.common_dir;
+        details.worktree_root = paths.worktree_root;
+        return details;
     }
 
-    let common_dir = common_git_dir(&git_dir);
-    let branch = branch_from_head(&git_dir);
-    let raw_remote = remote_url_from_config(&common_dir);
+    let branch = branch_from_head(&paths.git_dir);
+    let raw_remote = remote_url_from_config(&paths.common_dir);
     let remote = raw_remote.as_deref().map(sanitize_remote_url);
     let name = raw_remote
         .as_deref()
         .and_then(repo_name_from_remote)
         .unwrap_or(dir_name);
-    let head = resolve_head(&git_dir, &common_dir, &branch);
+    let head = resolve_head(&paths.git_dir, &paths.common_dir, &branch);
     let tags = match &head {
-        Some(h) => tags_at_head(&git_dir, &common_dir, dir, h),
+        Some(h) => tags_at_head(&paths.git_dir, &paths.common_dir, dir, h),
         None => Vec::new(),
     };
 
@@ -506,17 +686,18 @@ pub(crate) fn read_repo_info(dir: &Path, check_dirty: bool) -> RepoInfo {
         (None, _) => BranchStatus::Detached,
         (Some(_), None) => BranchStatus::NoRemote,
         (Some(b), Some(_)) => {
-            let up_ref = upstream_ref_from_config(&common_dir, b)
+            let up_ref = upstream_ref_from_config(&paths.common_dir, b)
                 .unwrap_or_else(|| format!("refs/remotes/origin/{b}"));
-            // upstream ref 本地不存在（线上无此分支 / 未 fetch）：直接判定，不起 git 进程
-            if !ref_exists(&git_dir, &common_dir, &up_ref) {
+            if !ref_exists(&paths.git_dir, &paths.common_dir, &up_ref) {
                 BranchStatus::NoUpstream
             } else {
-                let head_commit =
-                    read_ref_commit(&git_dir, &common_dir, &format!("refs/heads/{b}"));
-                let up_commit = read_ref_commit(&git_dir, &common_dir, &up_ref);
+                let head_commit = read_ref_commit(
+                    &paths.git_dir,
+                    &paths.common_dir,
+                    &format!("refs/heads/{b}"),
+                );
+                let up_commit = read_ref_commit(&paths.git_dir, &paths.common_dir, &up_ref);
                 match (head_commit, up_commit) {
-                    // 两者都能纯文件读到：相等=同步，不等才需要 rev-list 算精确差距
                     (Some(h), Some(u)) if h == u => BranchStatus::Synced,
                     _ => match ahead_behind(dir, b, &up_ref) {
                         Some((a, bb)) if a == 0 && bb == 0 => BranchStatus::Synced,
@@ -524,34 +705,57 @@ pub(crate) fn read_repo_info(dir: &Path, check_dirty: bool) -> RepoInfo {
                             ahead: a,
                             behind: bb,
                         },
-                        None => BranchStatus::NoUpstream, // 空仓库 / 线上无此分支 / 未 fetch
+                        None => BranchStatus::NoUpstream,
                     },
                 }
             }
         }
     };
 
-    // 开启 --dirty 时检查所有有效仓库的本地未提交改动
-    let dirty = if check_dirty && status != BranchStatus::Invalid {
+    let dirty = if check_dirty && paths.worktree_root.is_some() {
         git_worktree_dirty(dir)
     } else {
         None
     };
 
-    RepoInfo {
+    let shallow =
+        paths.common_dir.join("shallow").is_file() || paths.git_dir.join("shallow").is_file();
+    let object_dir = paths.common_dir.join("objects");
+    let alternates = alternates_of(&object_dir);
+
+    let info = RepoInfo {
         path: dir.to_path_buf(),
         name,
+        kind: paths.kind,
         branch,
         head,
         tags,
         status,
         dirty,
         remote,
+    };
+    RepoDetails {
+        info,
+        kind: paths.kind,
+        git_dir: paths.git_dir,
+        common_dir: paths.common_dir,
+        worktree_root: paths.worktree_root,
+        shallow,
+        object_dir,
+        alternates,
     }
 }
 
+/// 兼容旧接口：只取 RepoInfo。
+pub(crate) fn read_repo_info(dir: &Path, check_dirty: bool) -> RepoInfo {
+    read_repo_details(dir, check_dirty).info
+}
+
+/// 判断工作区是否有改动（含未跟踪文件）。用 `git status --porcelain`，非空即有改动。
+/// 返回 None 表示无法检查（git 不可用/命令失败）。
 pub(crate) fn git_worktree_dirty(dir: &Path) -> Option<bool> {
     let output = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .arg("status")
@@ -572,5 +776,16 @@ mod tests {
         let info = read_repo_info(Path::new("/nonexistent/path/demo"), false);
         assert_eq!(info.name, "demo");
         assert_eq!(info.status, BranchStatus::Invalid);
+    }
+
+    #[test]
+    fn config_bare_detection() {
+        assert!(config_is_bare(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+        ));
+        assert!(!config_is_bare(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n"
+        ));
+        assert!(!config_is_bare("[remote \"origin\"]\n\turl = x\n"));
     }
 }
