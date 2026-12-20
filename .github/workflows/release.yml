@@ -1,13 +1,19 @@
 name: Build Release
 
 on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches:
+      - main
+      - master
   push:
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: '手动构建的包版本名（留空则使用 manual-<短 SHA>；标签触发时始终使用标签名）'
+        description: '手动演练的包版本名（留空则 manual-<短 SHA>；仅构建 artifacts，不发布/不打标签/不同步 Formula）'
         required: false
         type: string
 
@@ -15,15 +21,108 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.workflow_run.head_sha || github.sha }}
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Prepare release plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve version and release guard
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          COMMIT="${WR_HEAD_SHA:-${GITHUB_SHA}}"
+          echo "commit=${COMMIT}" >> "${GITHUB_OUTPUT}"
+          cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ ! "${cargo_version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Cargo.toml 版本格式无效：${cargo_version}" >&2
+            exit 1
+          fi
+
+          # 手动演练：只构建 artifacts，不打标签、不发布 Release、不同步 Formula
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              version="${INPUT_VERSION}"
+            else
+              version="manual-${COMMIT:0:7}"
+            fi
+            version="${version//[^A-Za-z0-9._-]/-}"
+            echo "version=${version}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=" >> "${GITHUB_OUTPUT}"
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            echo "手动演练：version=${version}，仅构建并上传 artifacts，不发布/不打标签/不同步 Formula"
+            exit 0
+          fi
+
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            tag="${REF_NAME}"
+          else
+            tag="v${cargo_version}"
+          fi
+          if [[ "${tag}" != "v${cargo_version}" ]]; then
+            echo "标签 ${tag} 与 Cargo.toml 版本 v${cargo_version} 不一致，拒绝发布" >&2
+            exit 1
+          fi
+
+          # 幂等/防重复：已有同名 Release 直接跳过，不重复发布
+          if gh release view "${tag}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "Release ${tag} 已存在，跳过自动发布（防止重复发布）"
+            echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${tag}" >> "${GITHUB_OUTPUT}"
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # 防覆盖：已有标签只允许与目标提交一致；指向其他提交时拒绝覆盖并跳过
+          git fetch --tags --force origin >/dev/null 2>&1 || true
+          existing_tag_commit="$(git rev-parse -q --verify "refs/tags/${tag}^{commit}" 2>/dev/null || true)"
+          if [[ -n "${existing_tag_commit}" && "${existing_tag_commit}" != "${COMMIT}" ]]; then
+            echo "标签 ${tag} 已存在且指向 ${existing_tag_commit}，与目标提交 ${COMMIT} 不同；不覆盖已有标签，跳过自动发布" >&2
+            echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+            echo "release_tag=${tag}" >> "${GITHUB_OUTPUT}"
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "version=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          echo "准备发布 ${tag}（提交 ${COMMIT}，已有标签：${existing_tag_commit:-无}，Release：不存在）"
+
   build:
     name: Build ${{ matrix.name }}
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' || needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -48,28 +147,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Compute package version
-        id: version
-        shell: bash
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            version="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_VERSION}" ]]; then
-            version="${INPUT_VERSION}"
-          else
-            version="manual-${GITHUB_SHA:0:7}"
-          fi
-          # 只允许安全字符，避免分支名/斜杠破坏文件名
-          version="${version//[^A-Za-z0-9._-]/-}"
-          if [[ -z "${version}" ]]; then
-            version="manual-${GITHUB_SHA:0:7}"
-          fi
-          echo "version=${version}" >> "${GITHUB_OUTPUT}"
-          echo "PACKAGE_VERSION=${version}" >> "${GITHUB_ENV}"
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -136,16 +215,22 @@ jobs:
   release:
     name: Publish Release
     runs-on: ubuntu-latest
-    needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - prepare
+      - build
+    if: github.event_name != 'workflow_dispatch' && needs.prepare.outputs.should_release == 'true'
     permissions:
       contents: write
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      TARGET_COMMIT: ${{ needs.prepare.outputs.commit }}
 
     steps:
-      - name: Checkout (for Homebrew formula sync)
+      - name: Checkout target commit
         uses: actions/checkout@v7
         with:
-          ref: master
+          ref: ${{ needs.prepare.outputs.commit }}
           fetch-depth: 0
 
       - name: Download artifacts
@@ -154,33 +239,75 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Verify artifacts and checksums
         shell: bash
         run: |
           set -euo pipefail
-          cd dist
-          cat ./*.sha256 | sort -k2 > SHA256SUMS
-          cat SHA256SUMS
+          bash scripts/verify-release-artifacts.sh "${PACKAGE_VERSION}" dist
+
+      - name: Ensure release tag without overwriting existing tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin --tags --force
+          existing="$(git rev-parse -q --verify "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null || true)"
+          if [[ -n "${existing}" ]]; then
+            if [[ "${existing}" != "${TARGET_COMMIT}" ]]; then
+              echo "标签 ${RELEASE_TAG} 已存在且指向 ${existing}，与目标提交 ${TARGET_COMMIT} 不同；拒绝覆盖" >&2
+              exit 1
+            fi
+            echo "标签 ${RELEASE_TAG} 已存在并指向目标提交 ${TARGET_COMMIT}"
+          else
+            git tag "${RELEASE_TAG}" "${TARGET_COMMIT}"
+            git push origin "refs/tags/${RELEASE_TAG}"
+            echo "已创建并推送标签 ${RELEASE_TAG} -> ${TARGET_COMMIT}（GITHUB_TOKEN 推送不会触发下游 workflow，本流程继续完成构建校验/发布/Formula 同步）"
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: ${{ needs.prepare.outputs.release_tag }}
           files: dist/*
           generate_release_notes: true
           fail_on_unmatched_files: true
 
-      - name: Sync Homebrew formula
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Sync Homebrew formula to current default branch
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash scripts/update-formula.sh "${GITHUB_REF_NAME}" dist Formula/git-repo-scanner.rb
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet -- Formula/git-repo-scanner.rb; then
-            echo "Formula 已是最新，无需提交"
-          else
-            git add Formula/git-repo-scanner.rb
-            git commit -m "chore: sync Homebrew formula for ${GITHUB_REF_NAME}"
-            git push origin HEAD:master
+          DEFAULT_BRANCH="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          if [[ -z "${DEFAULT_BRANCH}" ]]; then
+            echo "无法通过 API 获取默认分支" >&2
+            exit 1
           fi
+          echo "当前默认分支：${DEFAULT_BRANCH}（Formula 将只推送到默认分支，绝不推回旧分支）"
+          for attempt in 1 2 3; do
+            git fetch --tags origin "${DEFAULT_BRANCH}"
+            git checkout -B "${DEFAULT_BRANCH}" "origin/${DEFAULT_BRANCH}"
+            bash scripts/update-formula.sh "${RELEASE_TAG}" dist Formula/git-repo-scanner.rb
+            if git diff --quiet -- Formula/git-repo-scanner.rb; then
+              echo "Formula 已是最新，无需提交"
+              exit 0
+            fi
+            git add Formula/git-repo-scanner.rb
+            git commit -m "chore: sync Homebrew formula for ${RELEASE_TAG} [skip ci]"
+            CURRENT_DEFAULT="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+            if [[ "${CURRENT_DEFAULT}" != "${DEFAULT_BRANCH}" ]]; then
+              echo "默认分支已从 ${DEFAULT_BRANCH} 变为 ${CURRENT_DEFAULT}，重新在最新默认分支上生成并推送"
+              DEFAULT_BRANCH="${CURRENT_DEFAULT}"
+              continue
+            fi
+            if git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"; then
+              echo "Formula 已同步到默认分支 ${DEFAULT_BRANCH}"
+              exit 0
+            fi
+            echo "第 ${attempt} 次推送 Formula 失败，拉取默认分支后重试" >&2
+            sleep 3
+          done
+          echo "同步 Homebrew Formula 失败" >&2
+          exit 1

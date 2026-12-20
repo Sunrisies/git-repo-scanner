@@ -22,9 +22,12 @@
 - 新增 `gitcmd` 统一只读 git 调用；代码拆分为 cli/app/scan/compare/doctor/size/remote/model/report/gitcmd 模块。
 - CI 增加 Formula 同步脚本离线自测与 Formula Ruby 语法校验。
 
-### 版本
+### CI / 发布 / 分支迁移
 
-- 版本号升至 `1.0.0`。
+- CI 增加 `workflow_dispatch` 与 `main`/`master` 兼容触发；增加 shell 脚本语法检查。
+- `Build Release` 改为自动发布流水线：主分支版本提升且 CI 成功后通过 `workflow_run` 触发，做幂等/防重复/防覆盖标签检查，四平台构建与 artifact 校验，创建标签（仅缺失时，不覆盖已有标签）、发布 Release，并动态同步本仓 Homebrew Formula 到当前默认分支；手动 tag push 同样走校验发布，`workflow_dispatch` 仅构建 artifacts 作为演练。
+- 默认分支通过 GitHub 原生 rename 从 `master` 迁移为 `main`；文档/CI/发布流程去除硬编码 `master` 推送目标，迁移期兼容双分支并避免推回旧分支。
+- 版本号保持 `1.0.0`，通过自动发布流程补发 v1.0.0 正式版本。
 
 ## [0.2.0] - 2026-12-20
 
