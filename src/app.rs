@@ -30,6 +30,8 @@ pub(crate) fn run(opts: Options) -> Result<(), String> {
         CommandKind::Compare => crate::compare::run(&opts),
         CommandKind::Doctor => crate::doctor::run(&opts),
         CommandKind::Size => crate::size::run(&opts),
+        CommandKind::Languages => crate::languages::run(&opts),
+        CommandKind::Missing => crate::missing::run(&opts),
     }
 }
 
@@ -112,7 +114,7 @@ fn run_scan(opts: &Options) -> Result<(), String> {
 
     match opts.format {
         OutputFormat::Json => println!("{json}"),
-        OutputFormat::Table => {
+        OutputFormat::Table | OutputFormat::Csv => {
             if let Some(path) = opts.json_path.as_deref() {
                 println!("已写入 {path}");
             }

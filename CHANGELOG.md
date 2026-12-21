@@ -2,6 +2,27 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## [1.1.0] - 2026-12-21
+
+### 新增
+
+- 新增 `languages` 子命令，支持三种模式：
+  - `languages --github <owner>`：Rust 原生 GraphQL 客户端（ureq + rustls）分页获取指定 owner 全部可访问公开/私有仓库，读取全部语言字节与占比、空仓状态、默认分支与最新提交、fork/归档/磁盘占用等；无需克隆仓库；支持 `--summary`、`--filter`、表格 / JSON / CSV 导出与 Markdown 报告；
+  - `languages --local [根目录]...`：离线只读逐仓库统计，基于 `git ls-tree -r -l -z HEAD` 的 blob 字节按扩展名/特殊文件名映射语言；明确注明与 GitHub Linguist 的口径差异（不排除 vendored/生成文件/二进制、不做内容识别、未提交改动不计入、未知归 `Other`）；
+  - `languages --compare --github <owner> [根目录]...`：按规范化完整远端地址匹配本地副本与远端仓库（多副本分别保留），输出语言明细/主语言与语言集合是否一致、本地与远端分支、同步状态（`synced`/`ahead`/`behind`/`diverged`/`unknown`）与修改状态（`dirty`）；缺少跟踪引用、缓存与远端不一致、分支不同、空仓/无 remote 等一律标 `unknown`（不自动 fetch）。
+- 新增 `missing --github <owner> [根目录]...`：识别 owner 扫描范围内尚未在本地克隆的仓库；按规范化完整远端地址匹配，保留同一远端的多份本地副本（`copies`/`copy_count`），单列未匹配的本地仓库（`other_local_repos`）；支持 `--summary`、`--filter`、表格/JSON/CSV/Markdown。
+- 新增通用 `--filter <条件>`（`name`/`lang`/`top`/`visibility`/`fork`/`archived`/`empty`/`dirty`/`state`/`sync`/`missing`，可重复或逗号分隔，AND；裸词按名称子串）、`--summary`、`--csv <路径>` 与 `--format csv`（仅 `languages`/`missing`）。
+- GitHub 认证解析顺序：`GITHUB_TOKEN` → `GH_TOKEN` → `gh auth token`；只读 GraphQL，不 clone/fetch/写仓库；凭据仅放入请求头，不写入输出/文件/记忆；错误信息、响应片段、本地 remote 地址统一脱敏（`***`）。
+- 限流与错误处理：主配额耗尽报错并给出 UTC 重置时间；次级限流（`retry-after` ≤5s）自动重试，否则明确报错；5xx/网络错误最多重试 3 次；401/403/404/GraphQL 错误给出中文提示；自定义 GraphQL 端点仅允许 `https://` 或本机回环地址（测试/自建兼容用）。
+- 新增单元测试与 `tests/v2.rs` 端到端集成测试（本机 Mock GraphQL 服务，覆盖分页、语言二次分页、限流/认证脱敏、过滤、CSV/JSON/Markdown 导出、同步状态、多副本保留与离线本地统计）。
+
+### 改进
+
+- `--format` 扩展 `csv`（保留 `table`/`json` 兼容）；`--report` 适用于全部命令。
+- 版本提升至 `1.1.0`；新增依赖 `ureq`（rustls，无系统 TLS 依赖）用于原生 HTTPS GraphQL 请求。
+- README 补充中文文档：语言统计口径差异、对比状态判定条件、认证与脱敏、过滤条件、导出格式与限制说明。
+- 所有既有命令（scan/compare/doctor/size/find）参数、输出与离线只读行为保持兼容。
+
 ## [1.0.0] - 2026-12-20（待发布）
 
 > 代码已完成并通过本地/CI 演练；等待 owner 审核合并 PR 后打 `v1.0.0` 标签发布，届时 Actions 会自动构建产物并同步 Homebrew Formula。

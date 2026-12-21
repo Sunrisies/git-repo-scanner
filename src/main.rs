@@ -5,8 +5,13 @@ mod app;
 mod cli;
 mod compare;
 mod doctor;
+mod filter;
 mod gitcmd;
+mod github;
+mod languages;
+mod missing;
 mod model;
+mod output;
 mod remote;
 mod report;
 mod scan;
@@ -20,9 +25,11 @@ fn main() {
         Ok(ParseOutcome::Help) => print_help(),
         Ok(ParseOutcome::Version) => print_version(),
         Ok(ParseOutcome::Run(opts)) => {
-            if let Err(msg) = validate_roots(&opts.roots) {
-                eprintln!("{msg}");
-                std::process::exit(2);
+            if opts.needs_roots() {
+                if let Err(msg) = validate_roots(&opts.roots) {
+                    eprintln!("{msg}");
+                    std::process::exit(2);
+                }
             }
             if let Err(msg) = app::run(opts) {
                 eprintln!("错误：{msg}");

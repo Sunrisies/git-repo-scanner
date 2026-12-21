@@ -2,7 +2,7 @@
 
 只读扫描、对比、体检、统计本地 Git 仓库，支持 macOS / Linux / Windows。默认离线、不修改被扫描仓库、不自动 fetch；所有 remote 地址中的凭据自动脱敏。
 
-版本：`1.0.0`
+版本：`1.1.0`
 
 ## 功能一览
 
@@ -13,13 +13,18 @@
 | `git-repo-scanner doctor` | 只读风险评估（`low` / `medium` / `high` / `unknown`）：暂存/未暂存/未跟踪/忽略文件、stash、独有提交、子模块、共享 worktree、浅克隆等；证据不足标未知；**绝不自动清理** |
 | `git-repo-scanner size` | 磁盘占用统计，按 inode 去重共享 git 存储与硬链接；保守估算同源低风险重复副本的可释放空间 |
 | `git-repo-scanner --find <地址>` | 按同源地址查找本地所有副本 |
+| `git-repo-scanner languages --github <owner>` | 通过 GitHub GraphQL 分页获取 owner 全部可访问公开/私有仓库的语言字节与占比、空仓状态（只读、不克隆） |
+| `git-repo-scanner languages --local` | 离线本地逐仓库统计语言（HEAD 树 blob 字节按扩展名映射，明确标注与 GitHub Linguist 的口径差异） |
+| `git-repo-scanner languages --compare --github <owner>` | 本地与远端按规范化完整远端匹配，对比语言、分支、同步、修改状态（无法判断标 `unknown`） |
+| `git-repo-scanner missing --github <owner>` | 识别 owner 扫描范围内尚未在本地克隆的仓库；按规范化完整远端匹配并保留同一远端的多份本地副本 |
 
 通用能力：
 
 - 支持指定多个路径/盘符；`SEARCH_ROOT` 环境变量可提供默认扫描根目录
 - 支持嵌套仓库、裸仓（bare）、链接 worktree、子模块；不跟随符号链接（防循环/越界）；权限/IO 错误跳过并计数
-- `--format table|json`、`--json <路径>`、`--report <路径>`（脱敏 Markdown 报告）
-- 远端凭据脱敏：`https://user:token@host/...` → `https://***@host/...`；敏感查询参数值同样脱敏
+- `--format table|json|csv`（`csv` 仅 `languages` / `missing`）、`--json <路径>`、`--csv <路径>`、`--report <路径>`（脱敏 Markdown 报告）
+- 新命令支持 `--summary`（仅汇总）与 `--filter <条件>`（`name=` / `lang=` / `top=` / `visibility=` / `fork=` / `archived=` / `empty=` / `dirty=` / `state=` / `sync=` / `missing=`，裸词按名称子串；多条件 AND）
+- 远端凭据脱敏：`https://user:token@host/...` → `https://***@host/...`；敏感查询参数值同样脱敏；GitHub 错误信息与响应片段同样脱敏
 - 所有 git 调用设置 `GIT_OPTIONAL_LOCKS=0`，只读探测不刷新/写入 index
 - 纯文件解析 `.git` 优先，必要时才调用 git
 
@@ -51,7 +56,7 @@ brew install sunrisies/git-repo-scanner-local/git-repo-scanner
 brew upgrade sunrisies/git-repo-scanner-local/git-repo-scanner
 ```
 
-> 主分支（`main`，迁移期兼容 `master`）版本提升且 CI 成功后，Release workflow 会自动打标签、构建四平台产物、校验、发布 Release，并运行 `scripts/update-formula.sh` 把最新版本/URL/SHA256 提交回当前默认分支的 `Formula/git-repo-scanner.rb`（只推当前默认分支，绝不推回旧分支）；升级前先 `git pull` 或 `brew update`。公式指向最新已同步的发布版本，`v1.0.0` 发布后即可升级到 1.0.0。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
+> 主分支（`main`，迁移期兼容 `master`）版本提升且 CI 成功后，Release workflow 会自动打标签、构建四平台产物、校验、发布 Release，并运行 `scripts/update-formula.sh` 把最新版本/URL/SHA256 提交回当前默认分支的 `Formula/git-repo-scanner.rb`（只推当前默认分支，绝不推回旧分支）；升级前先 `git pull` 或 `brew update`。公式指向最新已同步的发布版本，`v1.1.0` 发布后即可升级到 1.1.0。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
 
 ### 方式二：下载预编译包（推荐通用）
 
@@ -68,22 +73,22 @@ brew upgrade sunrisies/git-repo-scanner-local/git-repo-scanner
 
 ```bash
 # Linux：校验、解压、安装
-sha256sum -c git-repo-scanner-v1.0.0-linux-x86_64.tar.gz.sha256
-tar -xzf git-repo-scanner-v1.0.0-linux-x86_64.tar.gz
-sudo install -m 755 git-repo-scanner-v1.0.0-linux-x86_64/git-repo-scanner /usr/local/bin/
+sha256sum -c git-repo-scanner-v1.1.0-linux-x86_64.tar.gz.sha256
+tar -xzf git-repo-scanner-v1.1.0-linux-x86_64.tar.gz
+sudo install -m 755 git-repo-scanner-v1.1.0-linux-x86_64/git-repo-scanner /usr/local/bin/
 
 # macOS：校验、解压、安装
-shasum -a 256 -c git-repo-scanner-v1.0.0-macos-aarch64.tar.gz.sha256
-tar -xzf git-repo-scanner-v1.0.0-macos-aarch64.tar.gz
-sudo install -m 755 git-repo-scanner-v1.0.0-macos-aarch64/git-repo-scanner /usr/local/bin/
+shasum -a 256 -c git-repo-scanner-v1.1.0-macos-aarch64.tar.gz.sha256
+tar -xzf git-repo-scanner-v1.1.0-macos-aarch64.tar.gz
+sudo install -m 755 git-repo-scanner-v1.1.0-macos-aarch64/git-repo-scanner /usr/local/bin/
 ```
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash .\git-repo-scanner-v1.0.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\git-repo-scanner-v1.0.0-windows-x86_64.zip -DestinationPath .
-.\git-repo-scanner-v1.0.0-windows-x86_64\git-repo-scanner.exe --version
+Get-FileHash .\git-repo-scanner-v1.1.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\git-repo-scanner-v1.1.0-windows-x86_64.zip -DestinationPath .
+.\git-repo-scanner-v1.1.0-windows-x86_64\git-repo-scanner.exe --version
 ```
 
 ### 方式三：从源码构建
@@ -102,22 +107,32 @@ git-repo-scanner [scan] [选项] [扫描根目录]...
 git-repo-scanner compare [选项] [根目录]...
 git-repo-scanner doctor [选项] [根目录]...
 git-repo-scanner size [选项] [根目录]...
+git-repo-scanner languages --github <owner> [选项]
+git-repo-scanner languages --local [选项] [根目录]...
+git-repo-scanner languages --compare --github <owner> [选项] [根目录]...
+git-repo-scanner missing --github <owner> [选项] [根目录]...
 git-repo-scanner --find <git地址> [扫描目录]...
 ```
 
-无参数或 `--help` / `-h` 显示帮助；`--version` / `-V` 显示版本号（`1.0.0`）。
+无参数或 `--help` / `-h` 显示帮助；`--version` / `-V` 显示版本号（`1.1.0`）。
 
 ### 通用参数
 
 | 参数 | 说明 |
 | --- | --- |
 | `[扫描根目录]...` | 可传多个；未传时取 `SEARCH_ROOT`，否则当前目录 |
-| `--format <table\|json>` | `table`（默认）或 `json`（脱敏 JSON 输出到 stdout） |
+| `--format <table\|json\|csv>` | `table`（默认）、`json`（脱敏 JSON 输出到 stdout）或 `csv`（仅 `languages` / `missing`） |
 | `--json <路径>` | 将脱敏 JSON 写入指定文件（表格 scan 未指定时默认 `repos-<目录名>.json`） |
-| `--report <路径>` | 导出脱敏 Markdown 报告（自动创建父目录，适用于 scan/find/compare/doctor/size） |
-| `--dirty` | scan 模式：检查所有有效仓库工作区未提交改动（含未跟踪文件） |
+| `--csv <路径>` | 将 CSV 写入指定文件（仅 `languages` / `missing`；`--format csv` 直接打印到 stdout） |
+| `--report <路径>` | 导出脱敏 Markdown 报告（自动创建父目录，适用于所有命令） |
+| `--dirty` | scan 模式：检查所有有效仓库工作区未提交改动（含未跟踪文件）；`languages --local` 同样用 `--dirty` 检查改动 |
 | `--group-by <remote\|name>` | scan 分组：`remote`（默认，同源归一化）或 `name`（同名仓库） |
 | `--find <地址>` | 查找本地副本（忽略协议前缀、凭据、大小写、`.git`） |
+| `--github <owner>` | GitHub 用户名或组织名（`languages` / `missing`，只读 GraphQL） |
+| `--local` | `languages`：离线本地逐仓库统计（按扩展名映射） |
+| `--compare` | `languages`：本地与远端匹配对比（需同时指定 `--github <owner>`） |
+| `--summary` | 仅输出汇总，不输出逐仓库明细（`languages` / `missing`，表格/JSON/CSV 均适用） |
+| `--filter <条件>` | 过滤输出范围（`languages` / `missing`；可重复或逗号分隔，多条件 AND） |
 | `--version`, `-V` / `--help`, `-h` | 版本 / 帮助 |
 
 ### scan：扫描与分组
@@ -180,6 +195,79 @@ git-repo-scanner size --format json --report size.md ~/projects
 - `complete`：存在权限/IO 错误、跳过目录或无法读取的仓库时为 `false`，并说明统计可能偏低
 - 非 Unix 平台无法按 inode 去重硬链接，会在 `limitations` 中说明
 
+### languages：GitHub / 本地 / 对比
+
+```bash
+# 1) GitHub 远端：GraphQL 分页获取 owner 全部可访问公开/私有仓库（只读、不克隆）
+git-repo-scanner languages --github Sunrisies
+git-repo-scanner languages --github Sunrisies --summary
+git-repo-scanner languages --github Sunrisies --filter "lang=rust,visibility=private" --format json
+git-repo-scanner languages --github Sunrisies --summary --format csv --csv langs.csv
+
+# 2) 本地离线：逐仓库按 HEAD 树统计（不联网）
+git-repo-scanner languages --local .
+git-repo-scanner languages --local --dirty --report local-langs.md ~/projects
+
+# 3) 对比：本地 vs GitHub 远端（语言、分支、同步、修改状态；无法判断标 unknown）
+git-repo-scanner languages --compare --github Sunrisies ~/projects
+git-repo-scanner languages --compare --github Sunrisies --filter sync=unknown --format json ~/projects
+```
+
+**认证（只读，不上传源码/私有数据/凭据）**
+
+- 解析顺序：环境变量 `GITHUB_TOKEN` → `GH_TOKEN` → 调用本机 `gh auth token`（`gh auth login` 登录后可用）；
+- `languages --github` / `--compare` / `missing` 只发送 GraphQL 只读查询（不执行 mutation、不 clone、不 fetch、不 push）；
+- 访问私有仓库需要 token 具备 `repo` 权限；输出只记录凭据来源（`GITHUB_TOKEN` / `GH_TOKEN` / `gh`），绝不输出或落盘 token；
+- 所有 GitHub 错误信息、响应片段、本地 remote 地址均脱敏（`***`）；`GIT_REPO_SCANNER_GITHUB_GRAPHQL_URL` 仅用于测试/自建兼容端点，只接受 `https://` 或本机回环地址（避免明文外发凭据）。
+
+**GitHub 模式输出**
+
+- 每个仓库：`name_with_owner`、`url`、`ssh_url`、`is_private`、`is_fork`、`is_archived`、`is_empty`、`disk_usage_kb`、`default_branch`、`default_branch_oid`、`pushed_at`、`updated_at`、`total_bytes`、`top_language`、`languages`（`name`/`color`/`bytes`/`percent`，百分比保留 2 位小数）；
+- 自动分页：仓库连接每页 100 个，遇到 `hasNextPage` 继续；单个仓库语言超过 100 种时继续分页补齐；
+- `--summary`：`summary` 含仓库总数、公开/私有、fork/归档/空仓数、总字节、语言数、按语言汇总（`bytes`/`percent`/`repos_count`/`top_repos_count`）；JSON 中 `summary_only=true` 且 `repos=[]`；
+- 限流处理：主配额耗尽（`x-ratelimit-remaining: 0`）直接报错并给出 UTC 重置时间；次级限流（`retry-after`）在 5 秒内自动重试，否则明确报错；5xx/网络错误最多重试 3 次；所有错误均脱敏；
+- CSV：明细每个“仓库-语言”一行（空仓库也保留一行空语言/0 字节）；`--summary` 时导出语言汇总（`language,bytes,percent,repos_count,top_repos_count`）。
+
+**本地模式口径与差异（重要）**
+
+- 离线只读：对每个本地仓库执行 `git ls-tree -r -l -z HEAD`，按 HEAD 提交树中每个 blob 的 git 字节数与文件路径扩展名/特殊文件名映射语言；
+- 与 GitHub Linguist 口径不同：本地不做 vendored / 生成文件 / 文档 / 二进制内容排除，不做内容级语言识别，未跟踪或未提交改动不计入（统计基数为 `HEAD` 树），无法识别归入 `Other`，因此本地字节/占比与 GitHub 页面不会完全一致，语言集合也可能不同；
+- 仓库状态：`ok`（已统计）、`empty`（无提交）、`invalid`（`.git` 异常）、`unknown`（HEAD 树读取失败）；
+- CSV：明细每个“仓库-语言”一行；`--summary` 时导出语言汇总。
+
+**对比模式口径与状态**
+
+- 匹配键：规范化完整远端地址（`github.com/<owner>/<repo>`，忽略协议、凭据、大小写与尾部 `.git`）；同一远端的多份本地副本分别保留；
+- `branch_state`：`same`（本地当前分支 = 远端默认分支）、`different`、`unknown`；
+- `sync`：`synced` / `ahead` / `behind` / `diverged` / `unknown`。只有在本地分支等于远端默认分支、本地存在对应 remote-tracking 引用且该引用提交与远端默认分支当前提交一致时（并且未 shallow/缺对象）才判定；缺少引用、本地缓存与远端不一致、分支不同、空仓库、无 remote 或无法读取时一律标 `unknown`，**不自动 fetch**；
+- `dirty`：`git status --porcelain`（含未跟踪文件）；裸仓库或无法读取时为 `unknown`（JSON `null`）；
+- 语言对比：`local_languages`、`remote_languages`、`language_diff`（按语言给出本地/远端字节与占比）、`top_language_match`（主语言是否一致）、`languages_match`（语言集合是否一致，受口径差异影响）；
+- 远端未克隆仓库在 JSON 的 `remote_only` 中列出（表格仅显示数量，完整清单可用 `missing`）；CSV 明细每本地仓库一行，`--summary` 导出指标汇总。
+
+### missing：识别扫描范围内未克隆仓库
+
+```bash
+git-repo-scanner missing --github Sunrisies ~/projects
+git-repo-scanner missing --github Sunrisies --summary
+git-repo-scanner missing --github Sunrisies --filter "state=missing,visibility=private" --format csv --csv missing.csv
+```
+
+- 扫描范围：指定 owner 下当前凭据可访问的全部公开/私有仓库（可再用 `--filter` 收缩）；本地扫描根目录仅用于匹配哪些仓库已克隆；
+- 匹配与多副本：按规范化完整远端地址匹配；同一远端的多份本地副本全部保留在 `cloned[].copies`（`copy_count` 计数，不合并、不丢弃）；凭据已脱敏；
+- 输出：`missing`（未克隆仓库，含完整仓库信息与 `normalized`）、`cloned`（已克隆远端 + 全部本地副本路径/分支/HEAD/脱敏 remote）、`other_local_repos`（remote 指向其他 host/owner、无 remote 或 `.git` 异常，不计入未克隆判定）；
+- `summary`：`remote_total`、`scope_total`、`missing_total`、`missing_public`、`missing_private`、`cloned_remotes`、`local_copies_total`、`multi_copy_remotes`、`other_local_repos`；
+- CSV：明细每仓库一行，`status` 为 `missing` 或 `cloned`（含 `copies` 与 `local_paths`）；`--summary` 导出 `metric,value` 汇总；
+- 只读：不自动 clone、不 fetch、不修改本地仓库；未检查工作区改动（`dirty` 过滤不适用）。
+
+### 过滤与导出通用说明
+
+- `--filter` 条件可重复或逗号分隔，全部条件 AND；裸关键词等价于 `name=<关键词>`（大小写不敏感子串，匹配仓库名/路径/脱敏 remote）；
+- 支持键：`name`/`q`/`repo`、`lang`/`language`、`top`/`top_language`、`visibility=public|private`、`fork=`、`archived=`、`empty=`、`dirty=`、`state=ok|empty|invalid|unknown|missing|cloned`、`sync=synced|ahead|behind|diverged|unknown`、`missing=true|false`；
+- 无法判断的属性视为不匹配（例如本地命令没有 `visibility`、`missing` 命令没有 `dirty`；对比模式 `top=` 优先取远端主语言，语言集合取本地与远端并集）；
+- 过滤只缩小展示/汇总/导出范围，不减少 `languages --github` / `missing` 已分页获取的全部仓库（元数据中保留 `fetched_repos` 与筛选后数量）；
+- `--summary` 只输出汇总：JSON 中明细数组为空且 `summary_only=true`；CSV 输出该命令的汇总视图；Markdown 报告同样只含汇总；
+- JSON 写入 `--json <路径>`、CSV 写入 `--csv <路径>`、Markdown 写入 `--report <路径>`，自动创建父目录；与 `--format` 可同时使用。
+
 ### JSON 与报告导出
 
 - `scan --format json`：分组数组，每组含 `group_by`、`key`、`name`、`remote_url`、`repos`；repo 含 `path`、`name`、`kind`、`branch`、`head`、`tags`、`status`、`dirty`、`remote`
@@ -187,7 +275,11 @@ git-repo-scanner size --format json --report size.md ~/projects
 - `doctor --format json`：`command`、`version`、`read_only`、`offline`、`auto_cleanup`、`summary`、`limitations`、`repos`
 - `size --format json`：`command`、`version`、`read_only`、`offline`、`summary`、`limitations`、`shared_git_storages`、`reclaimable_candidates`、`repos`
 - `--find --format json`：`{ address, roots, count, skipped_dirs, repos }`
-- 所有输出（终端表格、JSON、Markdown 报告）中的 remote 凭据与敏感查询参数均已脱敏为 `***`
+- `languages --github --format json`：`command`、`mode=github`、`version`、`owner`、`owner_type`、`token_source`、`fetched_repos`、`filtered_repos`、`pages_fetched`、`total_count`、`filter`、`summary_only`、`rate_limit`、`warnings`、`summary`、`repos`、`limitations`
+- `languages --local --format json`：`command`、`mode=local`、`version`、`offline=true`、`roots`、`skipped_dirs`、`check_dirty`、`filter`、`summary_only`、`summary`、`repos`（`path`/`name`/`branch`/`head`/`remote`/`state`/`dirty`/`total_bytes`/`languages`）、`limitations`
+- `languages --compare --format json`：`command`、`mode=compare`、`owner`、`owner_type`、`token_source`、`roots`、`skipped_dirs`、`fetched_repos`、`filtered_local_repos`、`summary_only`、`rate_limit`、`warnings`、`summary`（含 `sync`/`dirty`/`branch`/`top_language`/`language_set` 计数）、`local_repos`、`remote_only`、`limitations`
+- `missing --format json`：`command`、`mode=github`、`owner`、`owner_type`、`token_source`、`roots`、`skipped_dirs`、`fetched_repos`、`scope_repos`、`summary_only`、`rate_limit`、`warnings`、`summary`、`missing`、`cloned`、`other_local_repos`、`limitations`
+- 所有输出（终端表格、JSON、CSV、Markdown 报告）中的 remote 凭据、敏感查询参数与 GitHub 错误信息均已脱敏为 `***`
 - `--report <路径>` 生成中文 Markdown 报告，包含汇总、仓库明细、局限说明与只读/不清理声明
 
 ## 边界与安全
@@ -198,7 +290,8 @@ git-repo-scanner size --format json --report size.md ~/projects
 - **权限错误**：无法读取的目录跳过并计入 `skipped_dirs`，不中断扫描；size 标 `complete=false`
 - **符号链接安全**：目录遍历与尺寸统计均不跟随符号链接（防止循环与越界）；`.git` 为符号链接时视为异常
 - **只读**：所有 git 探测设置 `GIT_OPTIONAL_LOCKS=0`；doctor 永不清理；size/compare 不写仓库
-- **离线局限**：不 fetch、不访问远端，无法确认远端最新状态；上游“过期”仅基于本地配置/引用/对象关系判断
+- **离线局限**：scan/compare/doctor/size/find 与 `languages --local` 默认离线、不访问远端，无法确认远端最新状态；上游“过期”仅基于本地配置/引用/对象关系判断
+- **GitHub 只读**：仅 `languages --github` / `languages --compare --github` / `missing --github` 只读调用 GitHub GraphQL（不 clone、不 fetch、不写仓库、不上传本地源码或私有数据）；凭据只放入 `Authorization` 请求头，不写入输出/报告/缓存；非 HTTPS 的自定义端点仅允许本机回环地址
 
 ## 开发与测试
 
@@ -212,7 +305,7 @@ bash scripts/test-verify-artifacts.sh target/release/git-repo-scanner
 ruby -c Formula/git-repo-scanner.rb
 ```
 
-测试覆盖：17 个单元测试 + 14 个端到端集成测试（真实 git 仓库，覆盖 compare/doctor/size、嵌套/裸仓/worktree/子模块/权限/符号链接、只读复扫、硬链接与共享存储去重、脱敏与报告导出等）。
+测试覆盖：33 个单元测试 + 20 个端到端集成测试（真实 git 仓库 + 本机 Mock GitHub GraphQL 服务，覆盖 languages 三种模式与分页、missing 多副本、限流/认证错误脱敏、CSV/JSON/Markdown 导出与过滤、compare/doctor/size、嵌套/裸仓/worktree/子模块/权限/符号链接、只读复扫、硬链接与共享存储去重等）。
 
 ### 代码结构
 
@@ -229,7 +322,12 @@ ruby -c Formula/git-repo-scanner.rb
 | `src/model.rs` | 数据结构与分支状态 |
 | `src/report.rs` | 同源/同名分组、表格与 scan Markdown 报告 |
 | `src/gitcmd.rs` | 统一只读 git 子进程调用（`GIT_OPTIONAL_LOCKS=0`） |
-| `tests/cli.rs` / `tests/v1.rs` | 端到端 CLI 集成测试 |
+| `src/github.rs` | GitHub GraphQL 客户端：凭据解析（GITHUB_TOKEN/GH_TOKEN/gh）、owner 仓库与语言分页、限流/错误处理、脱敏 |
+| `src/languages.rs` | `languages` 命令：GitHub/本地/对比模式、本地扩展名语言映射、口径说明、汇总与导出 |
+| `src/missing.rs` | `missing` 命令：规范化远端匹配、未克隆识别、多副本保留、汇总与导出 |
+| `src/filter.rs` | `--filter` 条件解析与匹配上下文 |
+| `src/output.rs` | 表格对齐、字节/百分比格式化、CSV 转义 |
+| `tests/cli.rs` / `tests/v1.rs` / `tests/v2.rs` | 端到端 CLI 集成测试（v2 覆盖 languages/missing 与 Mock GraphQL） |
 | `scripts/update-formula.sh` | 根据发布校验和生成/同步 Homebrew Formula |
 | `scripts/test-update-formula.sh` | Formula 同步脚本离线自测 |
 | `Formula/git-repo-scanner.rb` | 本仓 Homebrew Formula（由 release workflow 同步） |
@@ -243,7 +341,7 @@ ruby -c Formula/git-repo-scanner.rb
 - **Build Release**（`.github/workflows/release.yml`）：
   - **自动发布**：`workflow_run` 监听 `CI` 完成事件（仅默认分支 `main`/`master` 的 `push` 且 CI 成功）。`prepare` 读取 `Cargo.toml` 版本并做幂等/防覆盖检查：若同名 Release 已存在则跳过（防重复发布）；若同名标签已存在且指向其他提交则拒绝覆盖并跳过；否则四平台构建 → `scripts/verify-release-artifacts.sh` 校验 4 个压缩包、`.sha256`、压缩包内容并实际运行 Linux 二进制 `--version`/`--help` → 不存在标签时创建并推送标签（使用 `GITHUB_TOKEN` 推送标签不会触发下游 workflow，因此同一 run 继续完成发布与 Formula 同步）→ 发布 GitHub Release → 动态获取当前默认分支并同步本仓 `Formula/git-repo-scanner.rb`（提交带 `[skip ci]`，防止递归）
   - **手动推送 `v*` 标签**：同样进入校验/构建/发布/Formula 同步流程；已有 Release 跳过，不覆盖已有标签
-  - **手动演练（`workflow_dispatch`）**：只构建并上传四平台 artifacts（不发布 Release、不打标签、不同步 Formula），可填 `version` 输入（如 `v1.0.0`）
+  - **手动演练（`workflow_dispatch`）**：只构建并上传四平台 artifacts（不发布 Release、不打标签、不同步 Formula），可填 `version` 输入（如 `v1.1.0`）
   - 最小权限：workflow 顶层与 prepare/build 任务 `contents: read`，仅 release 任务 `contents: write`；并发组按目标提交串行，避免同一提交重复发布
 
 | 任务 | Runner | Rust target | 压缩包 |
@@ -275,7 +373,7 @@ git tag v1.0.1 && git push origin v1.0.1
 
 **手动演练（不发布）**
 
-在 Actions 页面手动运行 `Build Release` 并填写 `version`（如 `v1.0.0`），只会构建并上传四平台 artifacts，不会打标签/发布/修改 Formula。
+在 Actions 页面手动运行 `Build Release` 并填写 `version`（如 `v1.1.0`），只会构建并上传四平台 artifacts，不会打标签/发布/修改 Formula。
 
 发布后验证：
 

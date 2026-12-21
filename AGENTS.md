@@ -6,11 +6,11 @@
 - 敏感信息（账号/密码/密钥/token）不得写入记忆文件；以用户当前指令为准。
 
 ## 项目目标
-只读扫描、对比、体检、统计本地 Git 仓库：scan（同源/同名分组与元数据）、compare（真实同源+提交图关系与未推送/独有分支/浅克隆/对象共享检测）、doctor（保守风险体检，绝不清理）、size（磁盘与去重/可释放估算）；支持表格、脱敏 JSON、Markdown 报告导出、Homebrew 安装升级与跨平台发布。远端地址中的凭据必须脱敏。
+只读扫描、对比、体检、统计本地 Git 仓库：scan（同源/同名分组与元数据）、compare（真实同源+提交图关系与未推送/独有分支/浅克隆/对象共享检测）、doctor（保守风险体检，绝不清理）、size（磁盘与去重/可释放估算）；languages（GitHub GraphQL 分页语言统计 / 离线本地扩展名统计 / 本地与远端对比）、missing（识别 owner 范围内未克隆仓库并保留多副本）；支持 --summary、--filter、表格/脱敏 JSON/CSV/Markdown 导出、Homebrew 安装升级与跨平台发布。远端地址与 GitHub 错误信息中的凭据必须脱敏；不上传本地源码、私有数据或凭据。
 
 ## 技术栈
 - Rust（edition 2024，MSRV 1.85+）
-- 依赖：rayon、serde、serde_json
+- 依赖：rayon、serde、serde_json、ureq（rustls，仅用于 GitHub GraphQL）
 - GitHub Actions：PR CI（fmt/clippy/test/跨平台构建）与 v* 标签/手动打包分发
 
 ## 常用命令
@@ -24,6 +24,10 @@ cargo run -- --format json .
 cargo run -- compare --format json .
 cargo run -- doctor --format json .
 cargo run -- size --format json .
+cargo run -- languages --github Sunrisies --summary
+cargo run -- languages --local --format json .
+cargo run -- languages --compare --github Sunrisies --format json .
+cargo run -- missing --github Sunrisies --summary .
 bash scripts/test-update-formula.sh
 ```
 
@@ -39,7 +43,12 @@ bash scripts/test-update-formula.sh
 - `src/model.rs`：数据结构与分支状态
 - `src/report.rs`：同源/同名分组、表格与 scan Markdown 报告
 - `src/gitcmd.rs`：统一只读 git 调用（GIT_OPTIONAL_LOCKS=0）
-- `tests/cli.rs` / `tests/v1.rs`：端到端 CLI 集成测试
+- `src/github.rs`：GitHub GraphQL 客户端（认证解析、分页、限流/错误、脱敏）
+- `src/languages.rs`：languages 命令（GitHub/本地/对比、本地语言映射、口径说明、导出）
+- `src/missing.rs`：missing 命令（规范化远端匹配、未克隆识别、多副本保留）
+- `src/filter.rs`：--filter 条件解析与上下文匹配
+- `src/output.rs`：表格对齐、字节/百分比格式化、CSV 转义
+- `tests/cli.rs` / `tests/v1.rs` / `tests/v2.rs`：端到端 CLI 集成测试（v2 含 Mock GraphQL）
 - `scripts/update-formula.sh` / `scripts/test-update-formula.sh`：Homebrew Formula 生成与自测
 - `Formula/git-repo-scanner.rb`：本仓 Homebrew Formula（发布 workflow 自动同步）
 - `.github/workflows/ci.yml`：PR/默认分支（main，兼容 master 迁移）构建测试与 Formula 校验
@@ -49,7 +58,9 @@ bash scripts/test-update-formula.sh
 - `PROJECT_MEMORY.md` / `AGENTS.md` / `STATE.md`：项目记忆
 
 ## 关键约束
-- 只读且默认离线，不修改被扫描仓库，不自动 fetch，不自动清理；git 探测设置 `GIT_OPTIONAL_LOCKS=0`。
+- 只读且默认离线，不修改被扫描仓库，不自动 fetch/clone/清理；git 探测设置 `GIT_OPTIONAL_LOCKS=0`。仅 `languages --github/--compare` 与 `missing` 只读调用 GitHub GraphQL。
+- GitHub 凭据解析顺序 GITHUB_TOKEN → GH_TOKEN → `gh auth token`；凭据只放请求头，不写入任何输出/文件/记忆；错误与响应片段必须脱敏；不上传源码、私有数据或凭据；自定义 GraphQL 端点仅允许 https 或本机回环地址。
+- `languages --local` 与 GitHub Linguist 口径不同（扩展名映射、HEAD 树 blob 字节、不做 vendored/生成文件/二进制排除、未提交不计入、未知归 Other）；对比中同步状态缺少证据一律 `unknown`。
 - 优先纯文件解析 `.git`，仅在需要精确 ahead/behind/提交图/标签/工作区/子模块状态时调用 git。
 - 不跟随符号链接；权限/IO 错误跳过并计数；证据不足标未知。
 - 输出（表格、JSON、Markdown 报告、--find）中的所有 remote 地址必须隐藏凭据。
