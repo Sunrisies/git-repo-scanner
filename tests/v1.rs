@@ -303,7 +303,7 @@ fn compare_reports_relations_metadata_and_redaction() {
     assert!(!raw.contains(SECRET_TOKEN), "secret leaked:\n{raw}");
     let report: Value = serde_json::from_str(&raw).expect("valid compare JSON");
     assert_eq!(report["command"], "compare");
-    assert_eq!(report["version"], "1.0.0");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["offline"], true);
     assert_eq!(report["summary"]["total"], 8);
     assert_eq!(report["summary"]["same"], 1);
@@ -580,7 +580,7 @@ fn doctor_assesses_risk_conservatively_and_rescan_verifies() {
     assert!(!raw.contains(SECRET_TOKEN));
     let report: Value = serde_json::from_str(&raw).expect("valid doctor JSON");
     assert_eq!(report["command"], "doctor");
-    assert_eq!(report["version"], "1.0.0");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["read_only"], true);
     assert_eq!(report["auto_cleanup"], false);
     assert!(!report["limitations"].as_array().unwrap().is_empty());
@@ -814,7 +814,7 @@ fn size_dedupes_hardlinks_shared_storage_and_reclaims_safely() {
     assert!(!raw.contains(SECRET_TOKEN));
     let report: Value = serde_json::from_str(&raw).expect("valid size JSON");
     assert_eq!(report["command"], "size");
-    assert_eq!(report["version"], "1.0.0");
+    assert_eq!(report["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(report["read_only"], true);
     assert_eq!(report["summary"]["complete"], true);
     assert_eq!(report["summary"]["walk_errors"], 0);
