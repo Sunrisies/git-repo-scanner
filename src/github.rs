@@ -2,20 +2,27 @@
 // 认证只使用 token（GITHUB_TOKEN / GH_TOKEN / `gh auth token`），绝不输出或写入仓库。
 // 所有错误信息与响应片段统一脱敏后再展示。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type RawLanguageEdge = (String, Option<String>, u64);
 
 pub(crate) const DEFAULT_GRAPHQL_URL: &str = "https://api.github.com/graphql";
+pub(crate) const DEFAULT_API_URL: &str = "https://api.github.com";
 const MAX_ATTEMPTS: u32 = 3;
 const MAX_REPO_PAGES: usize = 200;
+const MAX_REST_REPO_PAGES: usize = 100;
 const MAX_LANGUAGE_PAGES: usize = 20;
+const REST_CACHE_SCHEMA: u32 = 1;
+const REST_CACHE_TTL_SECS: u64 = 24 * 3600;
 
 /// GitHub 语言占比（字节 + 百分比）。本地统计复用同一结构（color 为 None）。
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct LanguageShare {
     pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -24,7 +31,7 @@ pub(crate) struct LanguageShare {
     pub(crate) percent: f64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct GitHubRepo {
     pub(crate) name_with_owner: String,
     pub(crate) name: String,
@@ -42,6 +49,13 @@ pub(crate) struct GitHubRepo {
     pub(crate) total_bytes: u64,
     pub(crate) top_language: Option<String>,
     pub(crate) languages: Vec<LanguageShare>,
+    /// 是否已完整获取该仓库的语言数据（REST 匿名模式限流/错误时可能为 false）。
+    #[serde(default = "default_true")]
+    pub(crate) languages_complete: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl GitHubRepo {
@@ -69,7 +83,7 @@ impl GitHubRepo {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct RateLimit {
     pub(crate) limit: u64,
     pub(crate) cost: u64,
@@ -77,16 +91,32 @@ pub(crate) struct RateLimit {
     pub(crate) reset_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct CacheInfo {
+    pub(crate) hit: bool,
+    pub(crate) resumed_repos: usize,
+    pub(crate) resumed_repo_list: bool,
+    pub(crate) saved: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct OwnerFetch {
     pub(crate) owner: String,
     pub(crate) owner_type: String,
     pub(crate) token_source: &'static str,
+    pub(crate) api: &'static str,
+    pub(crate) anonymous: bool,
+    pub(crate) public_only: bool,
     pub(crate) pages_fetched: usize,
     pub(crate) total_count: Option<u64>,
     pub(crate) rate_limit: Option<RateLimit>,
     pub(crate) warnings: Vec<String>,
     pub(crate) repos: Vec<GitHubRepo>,
+    pub(crate) partial: bool,
+    pub(crate) list_complete: bool,
+    pub(crate) incomplete_repos: usize,
+    pub(crate) unfinished_repos: Vec<String>,
+    pub(crate) cache: Option<CacheInfo>,
 }
 
 struct Token {
@@ -94,13 +124,14 @@ struct Token {
     source: &'static str,
 }
 
-/// 凭据解析顺序：GITHUB_TOKEN → GH_TOKEN → `gh auth token`。只读取，不打印、不落盘。
-fn resolve_token() -> Result<Token, String> {
+/// 凭据解析顺序：GITHUB_TOKEN → GH_TOKEN → `gh auth token`。
+/// 只读取，不打印、不落盘。未发现任何凭据时返回 None（调用方自动使用匿名 REST 公开查询）。
+fn resolve_token() -> Option<Token> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(v) = std::env::var(key) {
             let v = v.trim().to_string();
             if !v.is_empty() {
-                return Ok(Token {
+                return Some(Token {
                     value: v,
                     source: key,
                 });
@@ -111,19 +142,15 @@ fn resolve_token() -> Result<Token, String> {
         Ok(out) if out.status.success() => {
             let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if v.is_empty() {
-                Err("未检测到 GitHub 凭据：gh auth token 返回空；请先运行 gh auth login 或设置 GITHUB_TOKEN（只读权限即可）".into())
+                None
             } else {
-                Ok(Token {
+                Some(Token {
                     value: v,
                     source: "gh",
                 })
             }
         }
-        Ok(_) => Err("未检测到 GitHub 凭据：gh 未登录或无权限；请运行 gh auth login，或设置 GITHUB_TOKEN / GH_TOKEN 环境变量（凭据只用于读取 API，不会输出或上传源码）".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("未检测到 GitHub 凭据：系统未找到 gh 命令且未设置 GITHUB_TOKEN / GH_TOKEN；请安装并登录 gh，或设置环境变量".into()),
-        Err(e) => Err(format!(
-            "无法通过 gh auth token 获取凭据（{e}）；请设置 GITHUB_TOKEN / GH_TOKEN 环境变量"
-        )),
+        _ => None,
     }
 }
 
@@ -146,6 +173,28 @@ fn graphql_url() -> Result<String, String> {
         }
     }
     Ok(DEFAULT_GRAPHQL_URL.to_string())
+}
+
+/// 自定义 REST API 端点：仅允许 https:// 或本机回环 http（测试/兼容自建端点）。
+fn api_base_url() -> Result<String, String> {
+    if let Ok(v) = std::env::var("GIT_REPO_SCANNER_GITHUB_API_URL") {
+        let v = v.trim().trim_end_matches('/').to_string();
+        if !v.is_empty() {
+            let lower = v.to_ascii_lowercase();
+            let https = lower.starts_with("https://");
+            let loopback_http = lower.starts_with("http://127.0.0.1:")
+                || lower.starts_with("http://localhost:")
+                || lower.starts_with("http://[::1]:");
+            if !https && !loopback_http {
+                return Err(
+                    "GIT_REPO_SCANNER_GITHUB_API_URL 仅允许 https:// 或本机回环 http://127.0.0.1 / localhost / [::1]"
+                        .into(),
+                );
+            }
+            return Ok(v);
+        }
+    }
+    Ok(DEFAULT_API_URL.to_string())
 }
 
 struct Client {
@@ -548,6 +597,7 @@ fn parse_repo_node(node: &Value) -> Result<(GitHubRepo, Option<String>), String>
             total_bytes,
             top_language,
             languages,
+            languages_complete: true,
         },
         lang_cursor,
     ))
@@ -617,14 +667,32 @@ fn parse_languages_page(payload: &Value, repo: &str) -> Result<ParsedLanguagesPa
     })
 }
 
-/// 获取指定 owner 的全部可访问仓库（公开 + 私有），自动分页并补齐每个仓库的语言分页。
-pub(crate) fn fetch_owner(owner: &str) -> Result<OwnerFetch, String> {
+/// 获取指定 owner 的仓库与语言数据。
+/// - `anonymous=true`（`--anonymous`）：完全不读取/发送任何凭据、不调用 gh，强制匿名 REST 公开查询；
+/// - `anonymous=false`：若存在凭据（GITHUB_TOKEN → GH_TOKEN → gh auth token）则使用已认证 GraphQL
+///   （保留私有仓库能力；无效凭据返回明确认证错误，绝不静默回退匿名）；无凭据时自动匿名 REST。
+pub(crate) fn fetch_owner(owner: &str, anonymous: bool) -> Result<OwnerFetch, String> {
     let owner = owner.trim();
     if owner.is_empty() {
         return Err("--github 需要指定 owner（GitHub 用户名或组织名）".into());
     }
-    let token = resolve_token()?;
-    let auth_source = token.source;
+    if anonymous {
+        return fetch_owner_rest(owner, "anonymous");
+    }
+    match resolve_token() {
+        Some(token) => {
+            let auth_source = token.source;
+            fetch_owner_graphql(owner, token, auth_source)
+        }
+        None => fetch_owner_rest(owner, "anonymous"),
+    }
+}
+
+fn fetch_owner_graphql(
+    owner: &str,
+    token: Token,
+    auth_source: &'static str,
+) -> Result<OwnerFetch, String> {
     let client = Client::new(token.value, auth_source, graphql_url()?);
 
     let mut repos: Vec<GitHubRepo> = Vec::new();
@@ -728,11 +796,787 @@ pub(crate) fn fetch_owner(owner: &str) -> Result<OwnerFetch, String> {
         owner: owner.to_string(),
         owner_type,
         token_source: auth_source,
+        api: "graphql",
+        anonymous: false,
+        public_only: false,
         pages_fetched,
         total_count,
         rate_limit,
         warnings,
         repos,
+        partial: false,
+        list_complete: true,
+        incomplete_repos: 0,
+        unfinished_repos: Vec::new(),
+        cache: None,
+    })
+}
+
+// ---------- 匿名 REST 公开仓库查询（无凭据 / --anonymous） ----------
+
+#[derive(Debug, Clone, Default)]
+struct RestMeta {
+    limit: Option<u64>,
+    remaining: Option<u64>,
+    reset_epoch: Option<i64>,
+    retry_after: Option<u64>,
+    link_next: bool,
+}
+
+#[derive(Debug, Clone)]
+enum RestError {
+    RateLimited { message: String },
+    Unauthorized(String),
+    Status { code: u16, message: String },
+    Other(String),
+}
+
+impl RestError {
+    fn message(&self) -> String {
+        match self {
+            RestError::RateLimited { message } => message.clone(),
+            RestError::Unauthorized(m) => m.clone(),
+            RestError::Status { message, .. } => message.clone(),
+            RestError::Other(m) => m.clone(),
+        }
+    }
+
+    fn is_not_found(&self) -> bool {
+        matches!(self, RestError::Status { code: 404, .. })
+    }
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_epoch_u64() -> u64 {
+    now_epoch().max(0) as u64
+}
+
+fn parse_rest_headers(resp: &ureq::Response) -> RestMeta {
+    RestMeta {
+        limit: resp
+            .header("x-ratelimit-limit")
+            .and_then(|v| v.trim().parse::<u64>().ok()),
+        remaining: resp
+            .header("x-ratelimit-remaining")
+            .and_then(|v| v.trim().parse::<u64>().ok()),
+        reset_epoch: resp
+            .header("x-ratelimit-reset")
+            .and_then(|v| v.trim().parse::<i64>().ok()),
+        retry_after: resp
+            .header("retry-after")
+            .and_then(|v| v.trim().parse::<u64>().ok()),
+        link_next: resp
+            .header("link")
+            .map(|l| l.contains("rel=\"next\"") || l.contains("rel=next"))
+            .unwrap_or(false),
+    }
+}
+
+fn merge_rate_limit(current: &mut Option<RateLimit>, meta: &RestMeta) {
+    if meta.remaining.is_none() && meta.limit.is_none() && meta.reset_epoch.is_none() {
+        return;
+    }
+    let prev = current.clone();
+    *current = Some(RateLimit {
+        limit: meta
+            .limit
+            .unwrap_or_else(|| prev.as_ref().map(|r| r.limit).unwrap_or(0)),
+        cost: 0,
+        remaining: meta
+            .remaining
+            .unwrap_or_else(|| prev.as_ref().map(|r| r.remaining).unwrap_or(0)),
+        reset_at: meta
+            .reset_epoch
+            .map(format_epoch_utc)
+            .or_else(|| prev.as_ref().and_then(|r| r.reset_at.clone())),
+    });
+}
+
+fn rate_limit_reset_suffix(meta: &RestMeta) -> String {
+    let mut out = String::new();
+    if let Some(epoch) = meta.reset_epoch {
+        out.push_str(&format!("，配额重置时间 {}", format_epoch_utc(epoch)));
+        let secs = (epoch - now_epoch()).max(0);
+        out.push_str(&format!("（约 {secs} 秒后）"));
+    }
+    if let Some(ra) = meta.retry_after {
+        out.push_str(&format!("，Retry-After {ra} 秒"));
+    }
+    out
+}
+
+struct RestClient {
+    agent: ureq::Agent,
+    base: String,
+}
+
+impl RestClient {
+    fn new(base: String) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout(Duration::from_secs(90))
+            .user_agent(concat!("git-repo-scanner/", env!("CARGO_PKG_VERSION")))
+            .build();
+        Self { agent, base }
+    }
+
+    /// 匿名只读 GET：绝不附加 Authorization 头；处理主/次级限流、Retry-After 与 5xx 重试。
+    fn get(&self, path_or_url: &str) -> Result<(Value, RestMeta), RestError> {
+        let url = if path_or_url.starts_with("https://") || path_or_url.starts_with("http://") {
+            path_or_url.to_string()
+        } else {
+            format!("{}{}", self.base, path_or_url)
+        };
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            let request = self
+                .agent
+                .get(&url)
+                .set("Accept", "application/vnd.github+json")
+                .set("X-GitHub-Api-Version", "2022-11-28");
+            match request.call() {
+                Ok(resp) => {
+                    let meta = parse_rest_headers(&resp);
+                    let text = resp
+                        .into_string()
+                        .map_err(|e| RestError::Other(format!("读取 GitHub 响应失败：{e}")))?;
+                    let value: Value = serde_json::from_str(&text).map_err(|_| {
+                        RestError::Other(format!(
+                            "GitHub 返回了无法解析的响应（已脱敏）：{}",
+                            truncate(&redact_text(&text, None), 300)
+                        ))
+                    })?;
+                    return Ok((value, meta));
+                }
+                Err(ureq::Error::Status(code, resp)) => {
+                    let meta = parse_rest_headers(&resp);
+                    let text = resp.into_string().unwrap_or_default();
+                    let redacted = redact_text(&text, None);
+                    let lower = redacted.to_ascii_lowercase();
+                    let primary_rate_limit = (code == 403 || code == 429)
+                        && (meta.remaining == Some(0)
+                            || (lower.contains("api rate limit exceeded")
+                                && !lower.contains("secondary rate limit")));
+                    if primary_rate_limit {
+                        let message = format!(
+                            "GitHub API 限流（主配额耗尽，HTTP {code}）{}；请稍后重试或改用有效凭据的已认证 GraphQL（匿名公开查询配额较低）。详情：{}",
+                            rate_limit_reset_suffix(&meta),
+                            truncate(&redacted, 300)
+                        );
+                        return Err(RestError::RateLimited { message });
+                    }
+                    if code == 403 || code == 429 {
+                        let secondary = lower.contains("secondary rate limit")
+                            || lower.contains("abuse detection")
+                            || meta.retry_after.is_some();
+                        if secondary {
+                            let wait = meta.retry_after.unwrap_or(1).clamp(1, 3600);
+                            if attempt < MAX_ATTEMPTS && wait <= 5 {
+                                std::thread::sleep(Duration::from_secs(wait));
+                                continue;
+                            }
+                            let message = format!(
+                                "GitHub API 触发次级限流（HTTP {code}），建议等待 {wait} 秒后重试{}。详情：{}",
+                                rate_limit_reset_suffix(&meta),
+                                truncate(&redacted, 300)
+                            );
+                            return Err(RestError::RateLimited { message });
+                        }
+                        return Err(RestError::Status {
+                            code,
+                            message: format!(
+                                "GitHub API 拒绝请求（HTTP {code}）：{}",
+                                truncate(&redacted, 300)
+                            ),
+                        });
+                    }
+                    if code == 401 {
+                        return Err(RestError::Unauthorized(format!(
+                            "GitHub 认证失败（HTTP 401）：token 无效或已过期。详情：{}",
+                            truncate(&redacted, 300)
+                        )));
+                    }
+                    if code >= 500 && attempt < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(300 * u64::from(attempt)));
+                        continue;
+                    }
+                    return Err(RestError::Status {
+                        code,
+                        message: format!(
+                            "GitHub API 请求失败（HTTP {code}）：{}",
+                            truncate(&redacted, 300)
+                        ),
+                    });
+                }
+                Err(ureq::Error::Transport(t)) => {
+                    if attempt < MAX_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+                        continue;
+                    }
+                    return Err(RestError::Other(redact_text(
+                        &format!("无法连接 GitHub API：{t}"),
+                        None,
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RestCache {
+    schema: u32,
+    scope: String,
+    owner: String,
+    owner_type: String,
+    owner_login: String,
+    list_complete: bool,
+    next_page: u64,
+    repos: Vec<GitHubRepo>,
+    saved_at: u64,
+}
+
+fn cache_base_dir() -> Option<PathBuf> {
+    if let Ok(v) = std::env::var("GIT_REPO_SCANNER_CACHE_DIR") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("XDG_CACHE_HOME") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v).join("git-repo-scanner"));
+        }
+    }
+    if cfg!(windows) {
+        if let Ok(v) = std::env::var("LOCALAPPDATA") {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(PathBuf::from(v).join("git-repo-scanner").join("cache"));
+            }
+        }
+    }
+    if let Ok(v) = std::env::var("HOME") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v).join(".cache").join("git-repo-scanner"));
+        }
+    }
+    if let Ok(v) = std::env::var("TEMP") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return Some(PathBuf::from(v).join("git-repo-scanner-cache"));
+        }
+    }
+    Some(std::env::temp_dir().join("git-repo-scanner-cache"))
+}
+
+/// 匿名缓存固定写入 `rest-anonymous/` 命名空间，与任何已认证数据隔离。
+fn anonymous_cache_path(owner: &str) -> Option<PathBuf> {
+    Some(
+        cache_base_dir()?
+            .join("rest-anonymous")
+            .join(format!("{}.json", owner.to_ascii_lowercase())),
+    )
+}
+
+fn load_rest_cache(owner: &str, warnings: &mut Vec<String>) -> Option<RestCache> {
+    let path = anonymous_cache_path(owner)?;
+    if !path.exists() {
+        return None;
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            warnings.push(format!("无法读取匿名缓存（已忽略）：{e}"));
+            return None;
+        }
+    };
+    let cache: RestCache = match serde_json::from_str(&text) {
+        Ok(c) => c,
+        Err(_) => {
+            warnings.push("匿名缓存格式无效（已忽略并丢弃）".to_string());
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+    };
+    let invalid_reason = if cache.schema != REST_CACHE_SCHEMA
+        || cache.scope != "anonymous"
+        || !cache.owner.eq_ignore_ascii_case(owner)
+        || cache.owner_type.is_empty()
+    {
+        Some("匿名缓存范围/版本不匹配（已忽略并丢弃）")
+    } else if cache.repos.iter().any(|r| r.is_private) {
+        Some("匿名缓存包含非公开仓库数据，已拒绝使用并丢弃")
+    } else if now_epoch_u64().saturating_sub(cache.saved_at) > REST_CACHE_TTL_SECS {
+        Some("匿名缓存已过期（已丢弃）")
+    } else {
+        None
+    };
+    if let Some(reason) = invalid_reason {
+        warnings.push(reason.to_string());
+        let _ = fs::remove_file(&path);
+        return None;
+    }
+    Some(cache)
+}
+
+fn save_rest_cache(owner: &str, cache: &RestCache, warnings: &mut Vec<String>) -> bool {
+    let Some(path) = anonymous_cache_path(owner) else {
+        warnings.push("无法确定匿名缓存目录，本次结果未缓存".to_string());
+        return false;
+    };
+    if let Some(parent) = path.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            warnings.push(format!("无法创建匿名缓存目录：{e}"));
+            return false;
+        }
+    }
+    let json = match serde_json::to_string_pretty(cache) {
+        Ok(j) => j,
+        Err(e) => {
+            warnings.push(format!("匿名缓存序列化失败：{e}"));
+            return false;
+        }
+    };
+    match fs::write(&path, json) {
+        Ok(_) => true,
+        Err(e) => {
+            warnings.push(format!("无法写入匿名缓存：{e}"));
+            false
+        }
+    }
+}
+
+fn parse_rest_repo(item: &Value, fallback_owner: &str) -> Result<GitHubRepo, String> {
+    let name = item
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub REST 返回的仓库缺少 name".to_string())?
+        .to_string();
+    let name_with_owner = item
+        .get("full_name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{fallback_owner}/{name}"));
+    let url = item
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let ssh_url = item
+        .get("ssh_url")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let is_private = item
+        .get("private")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let is_fork = item.get("fork").and_then(Value::as_bool).unwrap_or(false);
+    let is_archived = item
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let disk_usage_kb = item
+        .get("size")
+        .and_then(Value::as_i64)
+        .filter(|v| *v >= 0)
+        .map(|v| v as u64);
+    // REST repo 接口没有 isEmpty 字段：用 size==0 作为空仓初判；若 /languages 返回语言则修正为非空。
+    let is_empty = disk_usage_kb.unwrap_or(0) == 0;
+    let default_branch = item
+        .get("default_branch")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pushed_at = item
+        .get("pushed_at")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let updated_at = item
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok(GitHubRepo {
+        name_with_owner,
+        name,
+        url,
+        ssh_url,
+        is_private,
+        is_fork,
+        is_archived,
+        is_empty,
+        disk_usage_kb,
+        default_branch,
+        default_branch_oid: None,
+        pushed_at,
+        updated_at,
+        total_bytes: 0,
+        top_language: None,
+        languages: Vec::new(),
+        languages_complete: false,
+    })
+}
+
+fn parse_rest_languages(value: &Value) -> Result<Vec<RawLanguageEdge>, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "GitHub REST languages 响应不是 JSON 对象".to_string())?;
+    let mut entries = Vec::new();
+    for (name, bytes) in obj {
+        let bytes = bytes
+            .as_u64()
+            .ok_or_else(|| format!("GitHub REST languages 中 {name} 的字节数无效"))?;
+        if bytes == 0 {
+            continue;
+        }
+        entries.push((name.clone(), None, bytes));
+    }
+    Ok(entries)
+}
+
+fn fetch_rest_account(
+    client: &RestClient,
+    owner: &str,
+    rate_limit: &mut Option<RateLimit>,
+) -> Result<(String, String), RestError> {
+    match client.get(&format!("/users/{owner}")) {
+        Ok((val, meta)) => {
+            merge_rate_limit(rate_limit, &meta);
+            let login = val
+                .get("login")
+                .and_then(Value::as_str)
+                .unwrap_or(owner)
+                .to_string();
+            let typ = val
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("User")
+                .to_string();
+            Ok((typ, login))
+        }
+        Err(e) if e.is_not_found() => match client.get(&format!("/orgs/{owner}")) {
+            Ok((val, meta)) => {
+                merge_rate_limit(rate_limit, &meta);
+                let login = val
+                    .get("login")
+                    .and_then(Value::as_str)
+                    .unwrap_or(owner)
+                    .to_string();
+                Ok(("Organization".to_string(), login))
+            }
+            Err(e2) if e2.is_not_found() => Err(RestError::Status {
+                code: 404,
+                message: format!(
+                    "找不到 GitHub 用户/组织 {owner}（匿名 REST 公开查询；若需访问私有仓库请配置有效凭据）"
+                ),
+            }),
+            Err(e2) => Err(e2),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// 匿名 REST 公开仓库查询：用户 `/users/{owner}/repos` 或组织 `/orgs/{owner}/repos` 分页，
+/// 逐仓库调用 `/repos/{owner}/{repo}/languages` 获取全部语言字节分布；
+/// 限流时返回已获取的部分结果并写入匿名缓存，重跑时从缓存续查未完成仓库。
+fn fetch_owner_rest(owner: &str, token_source: &'static str) -> Result<OwnerFetch, String> {
+    let base = api_base_url()?;
+    let client = RestClient::new(base);
+    let mut warnings: Vec<String> = Vec::new();
+    let loaded = load_rest_cache(owner, &mut warnings);
+
+    let mut owner_type = String::new();
+    let mut owner_login = owner.to_string();
+    let mut list_complete = false;
+    let mut next_page: u64 = 1;
+    let mut repos: Vec<GitHubRepo> = Vec::new();
+    let mut pages_fetched = 0usize;
+    let mut rate_limit: Option<RateLimit> = None;
+    let mut cache_hit = false;
+    let mut resumed_repos = 0usize;
+    let mut resumed_repo_list = false;
+
+    if let Some(cache) = loaded {
+        cache_hit = true;
+        owner_type = cache.owner_type;
+        owner_login = cache.owner_login;
+        list_complete = cache.list_complete;
+        next_page = if cache.list_complete {
+            0
+        } else {
+            cache.next_page.max(1)
+        };
+        repos = cache.repos;
+        resumed_repo_list = !repos.is_empty();
+        resumed_repos = repos.iter().filter(|r| r.languages_complete).count();
+        warnings.push(format!(
+            "已加载匿名缓存：仓库 {} 个（语言已完成 {} 个，仓库列表{}）",
+            repos.len(),
+            resumed_repos,
+            if list_complete {
+                "完整"
+            } else {
+                "未完整，将续查"
+            }
+        ));
+    }
+
+    let mut seen: HashSet<String> = repos
+        .iter()
+        .map(|r| r.name_with_owner.to_ascii_lowercase())
+        .collect();
+
+    if owner_type.is_empty() {
+        match fetch_rest_account(&client, owner, &mut rate_limit) {
+            Ok((typ, login)) => {
+                owner_type = typ;
+                owner_login = login;
+            }
+            Err(e) => return Err(e.message()),
+        }
+    }
+
+    let mut list_rate_limited = false;
+    let mut rate_limited_message: Option<String> = None;
+
+    if !list_complete {
+        loop {
+            if next_page as usize > MAX_REST_REPO_PAGES {
+                warnings.push(format!(
+                    "仓库分页超过上限（{MAX_REST_REPO_PAGES} 页），已中止；当前为部分结果"
+                ));
+                break;
+            }
+            let is_org = owner_type.eq_ignore_ascii_case("Organization");
+            let path = if is_org {
+                format!("/orgs/{owner_login}/repos?per_page=100&page={next_page}&type=public")
+            } else {
+                format!("/users/{owner_login}/repos?per_page=100&page={next_page}&type=owner")
+            };
+            match client.get(&path) {
+                Ok((val, meta)) => {
+                    merge_rate_limit(&mut rate_limit, &meta);
+                    let arr = val
+                        .as_array()
+                        .ok_or_else(|| "GitHub REST 仓库列表响应不是数组".to_string())?;
+                    pages_fetched += 1;
+                    for item in arr {
+                        if item
+                            .get("private")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            warnings.push(
+                                "匿名 REST 响应包含非公开仓库，已忽略（不会输出或缓存私有数据）"
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        match parse_rest_repo(item, &owner_login) {
+                            Ok(repo) => {
+                                if repo.is_private {
+                                    continue;
+                                }
+                                if seen.insert(repo.name_with_owner.to_ascii_lowercase()) {
+                                    repos.push(repo);
+                                }
+                            }
+                            Err(e) => warnings.push(format!("忽略格式异常的仓库条目：{e}")),
+                        }
+                    }
+                    let has_next = meta.link_next || arr.len() == 100;
+                    if has_next {
+                        next_page += 1;
+                        if pages_fetched >= MAX_REST_REPO_PAGES {
+                            warnings.push(format!(
+                                "仓库分页达到上限（{MAX_REST_REPO_PAGES} 页），当前为部分结果"
+                            ));
+                            break;
+                        }
+                    } else {
+                        list_complete = true;
+                        next_page = 0;
+                        break;
+                    }
+                }
+                Err(RestError::RateLimited { message }) => {
+                    if repos.is_empty() {
+                        return Err(message);
+                    }
+                    list_rate_limited = true;
+                    rate_limited_message = Some(message);
+                    break;
+                }
+                Err(e) => {
+                    if repos.is_empty() {
+                        return Err(e.message());
+                    }
+                    warnings.push(format!(
+                        "获取仓库列表失败（第 {next_page} 页）：{}；当前为部分结果，重跑将续查",
+                        e.message()
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    let languages_rate_limited = list_rate_limited;
+    if languages_rate_limited && rate_limited_message.is_none() {
+        rate_limited_message = Some("GitHub API 限流，未继续查询仓库语言".to_string());
+    }
+
+    if !languages_rate_limited {
+        for repo in &mut repos {
+            if repo.languages_complete {
+                continue;
+            }
+            let full_name = repo.name_with_owner.clone();
+            let path = format!("/repos/{full_name}/languages");
+            match client.get(&path) {
+                Ok((val, meta)) => {
+                    merge_rate_limit(&mut rate_limit, &meta);
+                    let entries = match parse_rest_languages(&val) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            warnings.push(format!("解析仓库 {full_name} 语言响应失败：{e}"));
+                            continue;
+                        }
+                    };
+                    let total: u64 = entries.iter().map(|e| e.2).sum();
+                    let shares = build_language_shares(entries, total);
+                    let top = shares.first().map(|l| l.name.clone());
+                    let non_empty = !shares.is_empty();
+                    repo.languages = shares;
+                    repo.total_bytes = total;
+                    repo.top_language = top;
+                    repo.languages_complete = true;
+                    if non_empty {
+                        repo.is_empty = false;
+                    }
+                }
+                Err(RestError::RateLimited { message }) => {
+                    rate_limited_message = Some(message);
+                    break;
+                }
+                Err(e) => {
+                    warnings.push(format!(
+                        "获取仓库 {full_name} 的语言失败（保持未完成）：{}",
+                        e.message()
+                    ));
+                }
+            }
+        }
+    }
+
+    repos.sort_by(|a, b| {
+        a.name_with_owner
+            .to_ascii_lowercase()
+            .cmp(&b.name_with_owner.to_ascii_lowercase())
+    });
+
+    let unfinished_repos: Vec<String> = repos
+        .iter()
+        .filter(|r| !r.languages_complete)
+        .map(|r| r.name_with_owner.clone())
+        .collect();
+    let incomplete_repos = unfinished_repos.len();
+    let partial = !list_complete || incomplete_repos > 0;
+
+    let had_rate_limited = rate_limited_message.is_some();
+    if let Some(msg) = rate_limited_message {
+        if list_rate_limited {
+            warnings.push(format!(
+                "{msg}；仓库列表在第 {next_page} 页中断（已获取 {} 个仓库元数据），未完成仓库 {incomplete_repos} 个；当前为部分结果，已写入匿名缓存，重跑将续查",
+                repos.len()
+            ));
+        } else {
+            warnings.push(format!(
+                "{msg}；已保留已完成的语言结果，未完成仓库 {incomplete_repos} 个（部分结果）；已写入匿名缓存，重跑将续查"
+            ));
+        }
+    } else if incomplete_repos > 0 {
+        warnings.push(format!(
+            "部分结果：{incomplete_repos} 个仓库的语言数据未完成（{} 等）；已写入匿名缓存，重跑将续查",
+            unfinished_repos
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、")
+        ));
+    }
+    if !list_complete && !list_rate_limited {
+        warnings.push(format!(
+            "仓库列表尚未完整（当前 {} 个仓库）；已写入匿名缓存，重跑将续查剩余分页",
+            repos.len()
+        ));
+    }
+
+    if let Some(rl) = &rate_limit {
+        if rl.remaining == 0 {
+            if !had_rate_limited {
+                warnings
+                    .push("GitHub API 配额已耗尽（remaining=0），后续查询可能被限流".to_string());
+            }
+        } else if rl.remaining <= 10 {
+            warnings.push(format!(
+                "GitHub 匿名 REST 配额剩余较低（remaining={}/{}）",
+                rl.remaining, rl.limit
+            ));
+        }
+    }
+
+    let cache = RestCache {
+        schema: REST_CACHE_SCHEMA,
+        scope: "anonymous".to_string(),
+        owner: owner.to_string(),
+        owner_type: owner_type.clone(),
+        owner_login: owner_login.clone(),
+        list_complete,
+        next_page: if list_complete { 0 } else { next_page },
+        repos: repos.clone(),
+        saved_at: now_epoch_u64(),
+    };
+    let cache_saved = save_rest_cache(owner, &cache, &mut warnings);
+    let cache_info = Some(CacheInfo {
+        hit: cache_hit,
+        resumed_repos,
+        resumed_repo_list,
+        saved: cache_saved,
+    });
+
+    Ok(OwnerFetch {
+        owner: owner.to_string(),
+        owner_type,
+        token_source,
+        api: "rest",
+        anonymous: true,
+        public_only: true,
+        pages_fetched,
+        total_count: if list_complete {
+            Some(repos.len() as u64)
+        } else {
+            None
+        },
+        rate_limit,
+        warnings,
+        repos,
+        partial,
+        list_complete,
+        incomplete_repos,
+        unfinished_repos,
+        cache: cache_info,
     })
 }
 
@@ -1028,6 +1872,7 @@ mod tests {
             total_bytes: 100,
             top_language: Some("Rust".into()),
             languages: build_language_shares(vec![("Rust".into(), None, 100)], 100),
+            languages_complete: true,
         };
         let extra = json!({
             "data": {
@@ -1050,6 +1895,49 @@ mod tests {
         assert_eq!(repo.languages[0].percent, 50.0);
         assert_eq!(repo.languages[1].name, "Rust");
         assert_eq!(repo.languages[1].percent, 50.0);
+    }
+
+    #[test]
+    fn parses_rest_repo_and_full_language_distribution() {
+        let item = json!({
+            "name": "demo",
+            "full_name": "Octocat/Demo",
+            "private": false,
+            "fork": true,
+            "archived": false,
+            "size": 0,
+            "html_url": "https://github.com/Octocat/Demo",
+            "ssh_url": "git@github.com:Octocat/Demo.git",
+            "default_branch": null,
+            "pushed_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-02T00:00:00Z"
+        });
+        let mut repo = parse_rest_repo(&item, "Octocat").unwrap();
+        assert_eq!(repo.normalized_key(), "github.com/octocat/demo");
+        assert!(repo.is_fork);
+        assert!(repo.is_empty, "size=0 初判为空仓");
+        assert!(!repo.languages_complete);
+        assert_eq!(repo.default_branch_oid, None);
+        assert_eq!(repo.disk_usage_kb, Some(0));
+
+        // 即使 size=0，/languages 返回了语言就修正为非空并给出全部语言占比
+        let langs = parse_rest_languages(&json!({"Rust": 300, "Shell": 100, "Python": 0})).unwrap();
+        let total: u64 = langs.iter().map(|e| e.2).sum();
+        let shares = build_language_shares(langs, total);
+        assert_eq!(total, 400);
+        assert_eq!(shares.len(), 2);
+        assert_eq!(shares[0].name, "Rust");
+        assert_eq!(shares[0].bytes, 300);
+        assert_eq!(shares[0].percent, 75.0);
+        assert_eq!(shares[0].color, None);
+        assert_eq!(shares[1].name, "Shell");
+        assert_eq!(shares[1].percent, 25.0);
+        repo.languages_complete = true;
+        repo.languages = shares;
+        repo.top_language = Some("Rust".into());
+        repo.is_empty = false;
+        assert!(!repo.is_empty);
+        assert!(parse_rest_languages(&json!([])).is_err());
     }
 
     #[test]
