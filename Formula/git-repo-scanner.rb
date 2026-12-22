@@ -2,22 +2,22 @@
 class GitRepoScanner < Formula
   desc "Read-only scanner for local Git repositories (compare, doctor, size)"
   homepage "https://github.com/Sunrisies/git-repo-scanner"
-  version "1.2.0"
+  version "1.2.1"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/Sunrisies/git-repo-scanner/releases/download/v1.2.0/git-repo-scanner-v1.2.0-macos-aarch64.tar.gz"
-      sha256 "79f5ce26255938bf297c68d37f5470f13f8cdcf1412baa76d2e9230d38791545"
+      url "https://github.com/Sunrisies/git-repo-scanner/releases/download/v1.2.1/git-repo-scanner-v1.2.1-macos-aarch64.tar.gz"
+      sha256 "bf5e0fba125e95269398ebe2b6f8fb42eb32b2291bb900539eae39caa72e24d1"
     else
-      url "https://github.com/Sunrisies/git-repo-scanner/releases/download/v1.2.0/git-repo-scanner-v1.2.0-macos-x86_64.tar.gz"
-      sha256 "f5af35e94ccbcd234e40c99c282fbaaa48d214afa7e0cd37a9089659b436e976"
+      url "https://github.com/Sunrisies/git-repo-scanner/releases/download/v1.2.1/git-repo-scanner-v1.2.1-macos-x86_64.tar.gz"
+      sha256 "e9edaeb566db4a4491947c0470059479b75e839a516807827e5c7a8738c3bc11"
     end
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/Sunrisies/git-repo-scanner/releases/download/v1.2.0/git-repo-scanner-v1.2.0-linux-x86_64.tar.gz"
-      sha256 "78e152c9fa0631c175ebaba88034bcceffb0a9ab1f8f2dddf4f96ad4d33489fe"
+      url "https://github.com/Sunrisies/git-repo-scanner/releases/download/v1.2.1/git-repo-scanner-v1.2.1-linux-x86_64.tar.gz"
+      sha256 "18c37fa9a8a88bf5dfb8c2efeee28051fac1b0da874c44d5443276bc4f2ee0c1"
     end
   end
 
