@@ -1,8 +1,22 @@
-## 当前任务（v1.2.0 进行中）
-用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.2.0：已从最新 main 建独立分支 `feat/v1.2.0-anonymous-rest`，实现 GitHub 匿名 REST 公开仓库查询（无凭据自动匿名、`--anonymous` 强制不读不发凭据且不调用 gh、保留已认证 GraphQL 且无效凭据不回退、用户/组织分页、每仓库全部语言字节比例、空仓、summary/filter/导出、compare/missing 公开范围、限流/Retry-After/部分结果、匿名缓存续查与隔离）、中文帮助/README/CHANGELOG、版本 1.2.0、新增 tests/v3.rs（8 个集成测试）与单元测试。
-- 本地验证：`cargo fmt --check`、`cargo clippy --locked --all-targets --all-features -- -D warnings`、`cargo test --locked --all-targets`（34 单元 + 28 集成）全绿。
-- 真实公开账号验证（`env -i` 无 token、PATH 仅空目录无 gh、临时匿名缓存）：`languages --github octocat` 匿名 REST 获取 8 个公开仓库/5 种语言（`partial=false`，无 Authorization）；`missing --github octocat --anonymous` 8 未克隆公开、0 私有；`compare --github octocat --anonymous` 8 个公开远端未克隆；均无需克隆。
-- 待办：提交并推送分支 → 用 gh 开 PR → 修复 CI 至全绿 → 合入 main → 跟进自动发布 → 核验 v1.2.0 四平台资产/校验和/Homebrew/正式包匿名运行/不重复发布 → 写回最终 STATE。
+## 当前任务（v1.2.0 已完成）
+用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.2.0：已从 main 建独立分支 `feat/v1.2.0-anonymous-rest` 完成 GitHub REST 匿名公开仓库查询、限流部分结果与匿名缓存续查、文档/版本/测试；经 PR #5 合并 main，由既有 Actions 自动发布 v1.2.0，并完成资产/校验和/Homebrew/正式包匿名运行核验。
+
+## v1.2.0 已完成与验证结果
+- PR：#5 https://github.com/Sunrisies/git-repo-scanner/pull/5 （PR CI run `50944517140` 全绿；合并提交 `97a1914`）。
+- 实现：`--anonymous` CLI 选项与中文帮助；`src/github.rs` 保留已认证 GraphQL（无效凭据 401 明确报错不回退匿名），无凭据自动匿名 REST 公开查询（`/users/{owner}`/`/orgs/{owner}` 回退识别、用户/组织分页、逐仓库 `/repos/{owner}/{repo}/languages` 全部语言字节比例、空仓 `size==0`+languages 空确认）、`--anonymous` 不读不发凭据且不调用 gh、主/次级限流与 Retry-After/重置时间、部分结果字段（`partial`/`list_complete`/`incomplete_repos`/`unfinished_repos`/`warnings`）、匿名缓存 `rest-anonymous/<owner>.json`（24h TTL、`GIT_REPO_SCANNER_CACHE_DIR`、续查未完成分页/语言、拒绝含私库缓存、与认证命名空间隔离）；`src/languages.rs`/`src/missing.rs` 报告字段与表格/Markdown/导出更新，compare/missing 匿名范围仅公开仓库且未完成语言不误判；版本 1.2.0；README/CHANGELOG/AGENTS/STATE 更新；新增 `tests/v3.rs` 8 个端到端测试与 1 个 REST 单元测试。
+- 本地验证：`cargo fmt --all -- --check`、`cargo clippy --locked --all-targets --all-features -- -D warnings`、`cargo test --locked --all-targets`（34 单元 + 28 集成 = 62 tests）全绿；help/version 输出核对。
+- 真实公开账号验证（`env -i` 无 token、PATH 仅空目录无 gh、临时匿名缓存、未克隆任何仓库）：`languages --github octocat` 自动匿名 REST 获取 8 个公开仓库/5 种语言（`api=rest`、`anonymous=true`、`public_only=true`、`partial=false`、`total_count=8`，无 Authorization 头；Ruby/CSS/HTML/Shell/JavaScript 全语言分布）；`missing --github octocat --anonymous` 8 个未克隆公开仓库、`missing_private=0`；`compare --github octocat --anonymous` 8 个公开远端未克隆；匿名缓存仅 8 个公开仓库且无 token/私库数据。
+- main CI run `50944738617` 全绿（Lint & Test + 三平台 Build）；自动发布 run `50946391316`（workflow_run）成功：Prepare 检测 v1.2.0 标签/Release 不存在 → 四平台构建与 artifact 校验 → 创建推送标签 `v1.2.0` -> `97a1914` → 发布 GitHub Release v1.2.0（Latest，9 个资产：4 压缩包 + 4 `.sha256` + `SHA256SUMS`）→ Formula 同步提交 `72b2279`（`chore: sync Homebrew formula for v1.2.0 [skip ci]`）到 main。
+- Release 核验：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.2.0 ；9 个资产本地完整下载后，GitHub API digest、`shasum -a 256 -c SHA256SUMS`、各 `.sha256`、`origin/main:Formula/git-repo-scanner.rb` 三个平台 sha256 完全一致；压缩包内容含二进制 + README.md + CHANGELOG.md；`ruby -c Formula` 与 `scripts/test-update-formula.sh` 通过。
+- 正式包匿名运行：macos-aarch64 发布包在本机（arm64）`--version=1.2.0`、`--help` 含 `--anonymous`/REST/缓存说明；在 `env -i PATH=<空目录> HOME=<临时> GIT_REPO_SCANNER_CACHE_DIR=<临时>`（无 token、无 gh）运行真实 `languages --github octocat --format json` 成功：`api=rest`、`anonymous=true`、`public_only=true`、`token_source=anonymous`、8 个公开仓库/5 种语言、`partial=false`，缓存文件仅公开数据；未克隆任何仓库。
+- 防重复：仅存在一个 `v1.2.0` 标签（指向 `97a1914`）与一个 Release；Formula 同步仅一次（`72b2279`）；后续 STATE 文档提交触发的 workflow_run 已核验 should_release=false 跳过，无重复发布/无覆盖标签/无新增 Formula 提交。
+- 已知限制：REST repo 对象不含默认分支提交 OID，匿名 `languages --compare` 的 `sync` 仍为 `unknown`；匿名 REST 空仓以 `size==0` 且 languages 为空判定；匿名配额通常 60 次/小时，限流时输出部分结果与未完成数量，重跑缓存续查（24h TTL）；macos-x86_64 与 windows-x86_64 本机无 Rosetta/Wine 未原生运行，已校验哈希/压缩包内容并确认 CI 对应平台构建成功（Linux/macOS arm64 已运行）。
+
+## 关键决策（v1.2.0）
+- 接口选择：`--anonymous` 完全不解析凭据；否则有 `GITHUB_TOKEN`/`GH_TOKEN`/`gh auth token` 用已认证 GraphQL（保留私有仓库；401 明确失败不回退），无凭据自动匿名 REST（不依赖 gh，仅公开仓库）。
+- 匿名 REST 语言口径：逐仓库 `/languages` 拉取全部语言字节并按总字节计算占比，`languages` 输出全部语言；`top_language` 仅标注，过滤 `lang=` 匹配任意语言。
+- 匿名缓存固定 `rest-anonymous/` 命名空间（仅公开仓库、无 token、24h TTL、环境变量 `GIT_REPO_SCANNER_CACHE_DIR` 可覆盖），加载时拒绝并丢弃含 `is_private=true` 的缓存；已认证 GraphQL 不缓存，匿名不读认证命名空间。
+- 限流与部分结果：主配额耗尽立即报错并给出 UTC 重置时间/距重置秒数（REST 含 Retry-After），不空转重试；`retry-after <= 5s` 最多重试 3 次，>5s 直接报错并给等待秒数；语言/列表中途限流保留已获取结果，`languages_complete=false` 标记未完成，重跑缓存续查。
 
 ## v1.1.0 历史任务（已完成）
 用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.1.0：已从 main 开独立分支 `feat/v1.1.0-languages-github` 完成 languages/missing 功能、测试与中文文档；经 PR #4 合并 main，由既有 Actions 自动发布 v1.1.0，并完成资产/校验和/Homebrew/下载运行核验。
@@ -43,6 +57,9 @@
 - workflow 触发兼容 `main`/`master` 双分支；文档/默认分支引用统一为 `main`。
 
 ## 待办
+- [x] v1.2.0：实现匿名 REST 公开查询/强制匿名/限流部分结果/缓存续查与隔离、文档、版本 1.2.0 与测试
+- [x] v1.2.0：PR #5 CI 全绿并合并 main
+- [x] v1.2.0：自动发布 v1.2.0，核验四平台资产/校验和/Homebrew/正式包匿名运行/不重复发布
 - [x] v1.1.0：实现 languages/missing、过滤/汇总/CSV/JSON/Markdown、文档、版本与测试
 - [x] v1.1.0：PR #4 CI 全绿并合并 main
 - [x] v1.1.0：自动发布 v1.1.0，核验四平台资产/校验和/Homebrew/下载运行/不重复发布
@@ -53,4 +70,4 @@
 - 默认分支：`main`（原 `master` 已原生重命名）
 - 工作流：`.github/workflows/{ci,release}.yml`
 - 校验脚本：`scripts/verify-release-artifacts.sh` / `scripts/test-verify-artifacts.sh`
-- 发布页：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.1.0 （历史 v1.0.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.0.0 ）
+- 发布页：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.2.0 （历史 v1.1.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.1.0 ；v1.0.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.0.0 ）
