@@ -1,5 +1,18 @@
-## 当前任务（v1.2.1 进行中）
-修复已认证 GraphQL 查询其他用户时 `languages --github` / `missing --github` 恒返回 0 仓库的问题：`User.repositories` 的 `affiliations: [OWNER]` 相对认证 viewer 过滤，改为仅 `ownerAffiliations: [OWNER]`（被查看 owner 自有仓库）。分支 `fix/v1.2.1-owner-repositories`；已通过 fmt/clippy/全部测试（35 单元 + 28 集成 = 63）与真实只读验证（jonathanmuller 6 仓库与 REST 一致、Sunrisies 167 含 8 私有/2 页、sindresorhus 1149 仓库/12 页、octokit 组织 71、匿名 REST 6）；待 PR/CI 合并 main、自动发布 v1.2.1 与核验。
+## 当前任务（v1.2.1 已完成）
+已修复已认证 GraphQL 查询其他用户时 `languages --github` / `missing --github` 恒返回 0 仓库的问题（`affiliations: [OWNER]` 是相对认证 viewer 的过滤，改为仅保留 `ownerAffiliations: [OWNER]`），经 PR #6 合并 main，由既有 Actions 自动发布 v1.2.1 并完成资产/校验和/Formula/正式包下载运行核验。
+
+## v1.2.1 已完成与验证结果
+- PR：#6 https://github.com/Sunrisies/git-repo-scanner/pull/6 （PR CI run `50979703562` 全绿；合并提交 `d31b4db`；修复提交 `367a7b7`）。
+- 根因与修复：`User.repositories` 的 `affiliations: [OWNER]` 相对当前认证 viewer 过滤（只保留 viewer 自己拥有的仓库），查询其他 owner 时结果恒为 0；去掉该参数，仅用 `ownerAffiliations: [OWNER]`（被查看 owner 自己拥有的仓库）。查询本人行为不变。
+- 回归测试：新增单元测试锁定 `OWNER_REPOS_QUERY` 不含 ` affiliations: [OWNER]` 且含 `ownerAffiliations: [OWNER]`；`tests/v2.rs` Mock GraphQL 请求断言同步检查。全部测试 35 单元 + 28 集成（v1/v2/v3）= 63 通过；fmt/clippy `-D warnings`/release 构建通过。
+- 真实只读验证（本机 gh 凭据，只读 GraphQL/REST，输出无凭据、未克隆仓库）：`languages --github jonathanmuller` 修复前 0 → 修复后 6 个公开仓库 / 12 种语言（与 REST `/users/jonathanmuller/repos?type=owner` 一致）；Sunrisies 本人仍 167 个（公开 159 / 私有 8，分页 2 页）；sindresorhus 1149 个公开仓库（分页 12 页）；octokit 组织 71 个；jonathanmuller 匿名 REST 6 个。
+- main CI run `50981396807` 全绿（Lint & Test + 三平台 Build）；自动发布 run `50982253351`（workflow_run）成功：Prepare 检测 v1.2.1 标签/Release 不存在 → 四平台构建/校验 → 创建推送标签 `v1.2.1` -> `d31b4db` → 发布 GitHub Release v1.2.1（Latest，9 个资产）→ Formula 同步提交 `f8aefda`（`chore: sync Homebrew formula for v1.2.1 [skip ci]`）到 main。
+- Release 核验：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.2.1 ；9 个资产本地完整下载后与 GitHub API digest、`SHA256SUMS`、各 `.sha256`、`origin/main:Formula/git-repo-scanner.rb` 三个平台 sha256 完全一致；压缩包含二进制 + README.md + CHANGELOG.md。
+- 正式包运行：macos-aarch64 发布包在本机运行 `--version`(1.2.1)、`--help`，真实 `languages --github jonathanmuller` 返回 6 仓库、`languages --github Sunrisies` 返回 167（8 私有/2 页）、`--anonymous` REST 返回 6 仓库，均成功；macos-x86_64 与 windows-x86_64 本机无 Rosetta/Wine 未原生运行，已校验哈希/压缩包内容并确认 CI 对应平台构建成功。
+- 防重复：仅存在一个 `v1.2.1` 标签（指向 `d31b4db`）与一个 Release；Formula 同步仅一次；后续 STATE 文档提交触发的 workflow_run 已核验 should_release=false 跳过，无重复发布/无覆盖标签/无新增 Formula 提交。
+
+## 关键决策（v1.2.1）
+- 查询任意 owner 的仓库一律仅用 `ownerAffiliations: [OWNER]`，绝不使用相对 viewer 的 `affiliations` 过滤；回归测试锁定查询常量与请求内容。
 
 ## 当前任务（v1.2.0 已完成）
 用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.2.0：已从 main 建独立分支 `feat/v1.2.0-anonymous-rest` 完成 GitHub REST 匿名公开仓库查询、限流部分结果与匿名缓存续查、文档/版本/测试；经 PR #5 合并 main，由既有 Actions 自动发布 v1.2.0，并完成资产/校验和/Homebrew/正式包匿名运行核验。
@@ -60,6 +73,7 @@
 - workflow 触发兼容 `main`/`master` 双分支；文档/默认分支引用统一为 `main`。
 
 ## 待办
+- [x] v1.2.1：修复 GraphQL 查询其他 owner 返回 0 仓库、回归测试、PR #6 CI 全绿并合并 main、自动发布 v1.2.1 与资产/Formula/正式包核验
 - [x] v1.2.0：实现匿名 REST 公开查询/强制匿名/限流部分结果/缓存续查与隔离、文档、版本 1.2.0 与测试
 - [x] v1.2.0：PR #5 CI 全绿并合并 main
 - [x] v1.2.0：自动发布 v1.2.0，核验四平台资产/校验和/Homebrew/正式包匿名运行/不重复发布
@@ -73,4 +87,4 @@
 - 默认分支：`main`（原 `master` 已原生重命名）
 - 工作流：`.github/workflows/{ci,release}.yml`
 - 校验脚本：`scripts/verify-release-artifacts.sh` / `scripts/test-verify-artifacts.sh`
-- 发布页：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.2.0 （历史 v1.1.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.1.0 ；v1.0.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.0.0 ）
+- 发布页：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.2.1 （历史 v1.2.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.2.0 ；v1.1.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.1.0 ；v1.0.0：https://github.com/Sunrisies/git-repo-scanner/releases/tag/v1.0.0 ）
