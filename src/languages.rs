@@ -4,7 +4,9 @@ use crate::app::{write_json_file, write_text_file};
 use crate::cli::{CommandKind, Options, OutputFormat};
 use crate::filter::{FilterContext, context_for_remote};
 use crate::gitcmd;
-use crate::github::{GitHubRepo, LanguageShare, RateLimit, build_language_shares, fetch_owner};
+use crate::github::{
+    CacheInfo, GitHubRepo, LanguageShare, OwnerFetch, RateLimit, build_language_shares, fetch_owner,
+};
 use crate::model::BranchStatus;
 use crate::output::{
     format_bytes, format_percent, language_share_label, md_cell, print_grid, visibility_label,
@@ -362,12 +364,20 @@ struct LanguagesGitHubReport {
     owner: String,
     owner_type: String,
     token_source: &'static str,
+    api: &'static str,
+    anonymous: bool,
+    public_only: bool,
     fetched_repos: usize,
     filtered_repos: usize,
     pages_fetched: usize,
     total_count: Option<u64>,
     filter: Vec<String>,
     summary_only: bool,
+    partial: bool,
+    list_complete: bool,
+    incomplete_repos: usize,
+    unfinished_repos: Vec<String>,
+    cache: Option<CacheInfo>,
     rate_limit: Option<RateLimit>,
     warnings: Vec<String>,
     summary: LanguageSummary,
@@ -375,16 +385,66 @@ struct LanguagesGitHubReport {
     limitations: Vec<String>,
 }
 
-const GITHUB_LIMITATIONS: [&str; 5] = [
-    "GitHub 语言字节/占比来自 GitHub GraphQL `languages`（Linguist 统计，通常忽略 vendored/生成文件与二进制内容），与本地扩展名统计口径不同。",
-    "空仓库（isEmpty=true）没有语言数据，不计入字节；私有仓库仅在使用具备 repo 权限的凭据时可访问。",
-    "只读获取，不克隆仓库、不上传任何本地源码；凭据仅用于 Authorization 头，不写入任何输出（错误信息统一脱敏）。",
-    "`--filter` 只过滤展示与汇总范围，不会减少已分页获取的全部仓库；`--summary` 仅输出汇总。",
-    "GitHub API 存在配额限流（错误信息会注明主配额/次级限流与重置时间）；结果不缓存，数据以查询时为准。",
-];
+fn api_label(api: &str, anonymous: bool) -> &'static str {
+    match (api, anonymous) {
+        ("rest", true) => "REST 匿名公开",
+        ("rest", false) => "REST",
+        (_, true) => "匿名",
+        _ => "GraphQL 已认证",
+    }
+}
+
+fn partial_notice(fetched: &OwnerFetch) -> Option<String> {
+    if !fetched.partial {
+        return None;
+    }
+    let list_note = if fetched.list_complete {
+        "仓库列表完整".to_string()
+    } else {
+        "仓库列表未完整".to_string()
+    };
+    Some(format!(
+        "部分结果：未完成仓库语言查询 {} 个（{}；共 {} 个仓库）；重新运行将匿名缓存续查（若为匿名 REST）",
+        fetched.incomplete_repos,
+        list_note,
+        fetched.repos.len()
+    ))
+}
+
+fn github_limitations(fetched: &OwnerFetch) -> Vec<String> {
+    let mut out = vec![
+        "GitHub 语言字节/占比来自 GitHub Linguist 统计（GraphQL languages 或 REST languages），通常忽略 vendored/生成文件与二进制内容，与本地扩展名统计口径不同。"
+            .to_string(),
+        if fetched.anonymous {
+            "匿名 REST 模式只查询公开仓库：不读取、不发送任何凭据，也不调用 gh；私有仓库不会出现在结果、缓存或报告中。"
+                .to_string()
+        } else {
+            "空仓库（isEmpty=true）没有语言数据，不计入字节；私有仓库仅在使用具备 repo 权限的凭据时可访问。"
+                .to_string()
+        },
+        "只读获取，不克隆仓库、不上传任何本地源码；凭据仅用于 Authorization 头（匿名模式无 Authorization 头），不写入任何输出（错误信息统一脱敏）。"
+            .to_string(),
+        "`--filter` 只过滤展示与汇总范围，不会减少已分页获取的全部仓库；`--summary` 仅输出汇总。"
+            .to_string(),
+        if fetched.anonymous {
+            "匿名 REST 配额较低（通常 60 次/小时），仓库列表与每仓库 languages 各占请求；限流会给出重置/重试时间，保留部分结果并缓存续查（匿名缓存与认证数据隔离，仅存公开仓库数据）。REST 仓库对象不含默认分支提交 OID，compare 的同步状态可能为 unknown；空仓以 size==0 且 languages 为空判断。"
+                .to_string()
+        } else {
+            "GitHub GraphQL 存在配额限流（错误信息会注明主配额/次级限流与重置时间）；已认证 GraphQL 结果不缓存，数据以查询时为准。"
+                .to_string()
+        },
+    ];
+    if fetched.anonymous {
+        out.push(
+            "匿名 REST 部分结果：若限流/错误导致部分仓库语言未完成，`partial=true`、`incomplete_repos` 与 `unfinished_repos` 给出未完成数量与仓库；重跑会从匿名缓存续查（默认保留 24 小时，可用 GIT_REPO_SCANNER_CACHE_DIR 指定目录）。"
+                .to_string(),
+        );
+    }
+    out
+}
 
 fn run_github(opts: &Options, owner: &str) -> Result<(), String> {
-    let fetched = fetch_owner(owner)?;
+    let fetched = fetch_owner(owner, opts.anonymous)?;
     let filter = opts.filter.clone();
     let filtered: Vec<GitHubRepo> = fetched
         .repos
@@ -400,12 +460,20 @@ fn run_github(opts: &Options, owner: &str) -> Result<(), String> {
         owner: fetched.owner.clone(),
         owner_type: fetched.owner_type.clone(),
         token_source: fetched.token_source,
+        api: fetched.api,
+        anonymous: fetched.anonymous,
+        public_only: fetched.public_only,
         fetched_repos: fetched.repos.len(),
         filtered_repos: filtered.len(),
         pages_fetched: fetched.pages_fetched,
         total_count: fetched.total_count,
         filter: filter.raw().to_vec(),
         summary_only: opts.summary,
+        partial: fetched.partial,
+        list_complete: fetched.list_complete,
+        incomplete_repos: fetched.incomplete_repos,
+        unfinished_repos: fetched.unfinished_repos.clone(),
+        cache: fetched.cache.clone(),
         rate_limit: fetched.rate_limit.clone(),
         warnings: fetched.warnings.clone(),
         summary,
@@ -414,8 +482,11 @@ fn run_github(opts: &Options, owner: &str) -> Result<(), String> {
         } else {
             filtered.clone()
         },
-        limitations: GITHUB_LIMITATIONS.iter().map(|s| s.to_string()).collect(),
+        limitations: github_limitations(&fetched),
     };
+    if let Some(note) = partial_notice(&fetched) {
+        eprintln!("提示：{note}");
+    }
     let json =
         serde_json::to_string_pretty(&report).map_err(|e| format!("JSON 序列化失败：{e}"))?;
     let csv = if opts.summary {
@@ -524,11 +595,19 @@ fn print_language_aggregates(languages: &[LanguageAggregate]) {
 
 fn print_github_table(report: &LanguagesGitHubReport) {
     println!(
-        "GitHub 语言统计（owner：{}，类型：{}，凭据来源：{}）",
-        report.owner, report.owner_type, report.token_source
+        "GitHub 语言统计（owner：{}，类型：{}，接口：{}，凭据来源：{}）",
+        report.owner,
+        report.owner_type,
+        api_label(report.api, report.anonymous),
+        report.token_source
     );
     println!(
-        "仓库：可访问 {} 个，筛选后 {} 个（公开 {} / 私有 {}；fork {} / 归档 {} / 空仓 {}）",
+        "仓库：{} {} 个，筛选后 {} 个（公开 {} / 私有 {}；fork {} / 归档 {} / 空仓 {}）",
+        if report.public_only {
+            "公开"
+        } else {
+            "可访问"
+        },
         report.fetched_repos,
         report.filtered_repos,
         report.summary.public_repos,
@@ -537,6 +616,26 @@ fn print_github_table(report: &LanguagesGitHubReport) {
         report.summary.archived,
         report.summary.empty_repos
     );
+    if report.partial {
+        println!(
+            "结果状态：部分结果（未完成仓库 {} 个；仓库列表{}）",
+            report.incomplete_repos,
+            if report.list_complete {
+                "完整"
+            } else {
+                "未完整"
+            }
+        );
+        if !report.unfinished_repos.is_empty() {
+            println!("未完成仓库：{}", report.unfinished_repos.join("、"));
+        }
+    }
+    if let Some(cache) = &report.cache {
+        println!(
+            "匿名缓存：命中 {}，续查仓库 {} 个，仓库列表续查 {}，本次已保存 {}",
+            cache.hit, cache.resumed_repos, cache.resumed_repo_list, cache.saved
+        );
+    }
     println!(
         "总字节：{}（{} 种语言；分页 {} 页）",
         format_bytes(report.summary.total_bytes),
@@ -609,10 +708,13 @@ fn render_github_markdown(report: &LanguagesGitHubReport, repos: &[GitHubRepo]) 
     let mut out = String::new();
     out.push_str("# git-repo-scanner languages --github 报告\n\n");
     out.push_str(&format!(
-        "- 版本：`{}`\n- owner：`{}`（{}）\n- 凭据来源：`{}`\n- 仓库：获取 {} 个，筛选后 {} 个（公开 {} / 私有 {} / fork {} / 归档 {} / 空仓 {}）\n- 总字节：{}（{} 种语言）\n- 过滤：{}\n\n",
+        "- 版本：`{}`\n- owner：`{}`（{}）\n- 接口：{}（匿名：{}，仅公开：{}）\n- 凭据来源：`{}`\n- 仓库：获取 {} 个，筛选后 {} 个（公开 {} / 私有 {} / fork {} / 归档 {} / 空仓 {}）\n- 结果状态：{}（未完成仓库 {} 个；仓库列表{}）\n- 总字节：{}（{} 种语言）\n- 过滤：{}\n\n",
         report.version,
         report.owner,
         report.owner_type,
+        api_label(report.api, report.anonymous),
+        report.anonymous,
+        report.public_only,
         report.token_source,
         report.fetched_repos,
         report.filtered_repos,
@@ -621,10 +723,26 @@ fn render_github_markdown(report: &LanguagesGitHubReport, repos: &[GitHubRepo]) 
         report.summary.forks,
         report.summary.archived,
         report.summary.empty_repos,
+        if report.partial { "部分结果" } else { "完整" },
+        report.incomplete_repos,
+        if report.list_complete { "完整" } else { "未完整" },
         format_bytes(report.summary.total_bytes),
         report.summary.languages_total,
         if report.filter.is_empty() { "无".to_string() } else { report.filter.join("  ") }
     ));
+    if !report.unfinished_repos.is_empty() {
+        out.push_str(&format!(
+            "- 未完成仓库：{}\n",
+            report.unfinished_repos.join("、")
+        ));
+    }
+    if let Some(cache) = &report.cache {
+        out.push_str(&format!(
+            "- 匿名缓存：命中 {}，续查仓库 {} 个，仓库列表续查 {}，本次已保存 {}\n",
+            cache.hit, cache.resumed_repos, cache.resumed_repo_list, cache.saved
+        ));
+    }
+    out.push('\n');
     if !report.summary_only {
         out.push_str("## 仓库明细\n\n");
         out.push_str("| 仓库 | 可见性 | 标记 | 默认分支 | 字节 | 语言占比 |\n| --- | --- | --- | --- | --- | --- |\n");
@@ -1041,12 +1159,20 @@ struct LanguagesCompareReport {
     owner: String,
     owner_type: String,
     token_source: &'static str,
+    api: &'static str,
+    anonymous: bool,
+    public_only: bool,
     roots: Vec<String>,
     skipped_dirs: usize,
     fetched_repos: usize,
     filtered_local_repos: usize,
     filter: Vec<String>,
     summary_only: bool,
+    partial: bool,
+    list_complete: bool,
+    incomplete_repos: usize,
+    unfinished_repos: Vec<String>,
+    cache: Option<CacheInfo>,
     rate_limit: Option<RateLimit>,
     warnings: Vec<String>,
     summary: CompareLanguageSummary,
@@ -1055,13 +1181,38 @@ struct LanguagesCompareReport {
     limitations: Vec<String>,
 }
 
-const COMPARE_LIMITATIONS: [&str; 5] = [
-    "语言对比：本地为扩展名映射的 HEAD 树 blob 字节，远端为 GitHub GraphQL `languages`（Linguist），两者口径不同，百分比/语言集合差异仅供参考。",
-    "同步状态仅在本地当前分支等于远端默认分支、且本地 remote-tracking 引用存在并与远端默认分支当前提交一致时可判定；缺少引用、本地缓存与远端不一致、分支不同或无法读取时一律标 unknown（不自动 fetch）。",
-    "修改状态来自 `git status --porcelain`（含未跟踪文件）；裸仓库或无法读取时标 unknown。",
-    "匹配使用规范化完整远端地址（忽略协议、凭据、大小写与尾部 .git）；同一远端的多份本地副本分别保留，不合并。",
-    "远端仓库来自指定 owner 下当前凭据可访问的公开/私有仓库；未匹配到 GitHub 远端的本地仓库与远端未克隆仓库分别列出。",
-];
+fn compare_limitations(fetched: &OwnerFetch) -> Vec<String> {
+    let mut out = vec![
+        "语言对比：本地为扩展名映射的 HEAD 树 blob 字节，远端为 GitHub Linguist 统计（GraphQL 或 REST languages），两者口径不同，百分比/语言集合差异仅供参考。"
+            .to_string(),
+        "同步状态仅在本地当前分支等于远端默认分支、且本地 remote-tracking 引用存在并与远端默认分支当前提交一致时可判定；缺少引用、本地缓存与远端不一致、分支不同或无法读取时一律标 unknown（不自动 fetch）。"
+            .to_string(),
+        "修改状态来自 `git status --porcelain`（含未跟踪文件）；裸仓库或无法读取时标 unknown。"
+            .to_string(),
+        "匹配使用规范化完整远端地址（忽略协议、凭据、大小写与尾部 .git）；同一远端的多份本地副本分别保留，不合并。"
+            .to_string(),
+        if fetched.anonymous {
+            "匿名 REST 模式只匹配 owner 的公开仓库（不读取/不发送凭据、不调用 gh，不包含私有仓库）；REST 仓库对象不含默认分支提交 OID，同步状态可能为 unknown。"
+                .to_string()
+        } else {
+            "远端仓库来自指定 owner 下当前凭据可访问的公开/私有仓库；未匹配到 GitHub 远端的本地仓库与远端未克隆仓库分别列出。"
+                .to_string()
+        },
+    ];
+    if fetched.partial {
+        out.push(
+            "远端查询为部分结果：未完成语言数据的仓库不会给出语言集合/差异结论（保持 unknown），详见 partial、incomplete_repos 与 unfinished_repos；匿名 REST 重跑将缓存续查。"
+                .to_string(),
+        );
+    }
+    if fetched.anonymous {
+        out.push(
+            "匿名 REST 缓存仅存公开仓库数据并与已认证数据隔离；限流时保留部分结果并给出重置/重试时间。"
+                .to_string(),
+        );
+    }
+    out
+}
 
 fn compute_branch_sync(
     details: &RepoDetails,
@@ -1220,20 +1371,24 @@ fn build_compare_row(
     let local_top = local.languages.first().map(|l| l.name.clone());
     let remote_langs = remote.map(|r| r.languages.clone());
     let remote_top = remote.and_then(|r| r.top_language.clone());
-    let languages_match = remote.map(|r| {
+    let remote_complete = remote.map(|r| r.languages_complete).unwrap_or(false);
+    let languages_match = remote.and_then(|r| {
+        if !remote_complete {
+            return None;
+        }
         let mut local_set: Vec<String> = local.languages.iter().map(|l| l.name.clone()).collect();
         let mut remote_set: Vec<String> = r.languages.iter().map(|l| l.name.clone()).collect();
         local_set.sort();
         remote_set.sort();
-        local_set == remote_set
+        Some(local_set == remote_set)
     });
-    let top_language_match = match (&local_top, &remote_top) {
-        (Some(a), Some(b)) => Some(a == b),
+    let top_language_match = match (&local_top, &remote_top, remote_complete) {
+        (Some(a), Some(b), true) => Some(a == b),
         _ => None,
     };
     let language_diff = match remote {
-        Some(r) => build_language_diff(&local.languages, &r.languages),
-        None => Vec::new(),
+        Some(r) if remote_complete => build_language_diff(&local.languages, &r.languages),
+        _ => Vec::new(),
     };
     let mut notes: Vec<String> = Vec::new();
     let (branch_state, sync, sync_detail) = match remote {
@@ -1257,8 +1412,11 @@ fn build_compare_row(
         }
     };
     if let Some(r) = remote {
-        if r.is_empty {
+        if r.is_empty && r.languages_complete {
             notes.push("远端为空仓库（无任何提交/语言）".to_string());
+        }
+        if !r.languages_complete {
+            notes.push("远端语言数据未完成（部分结果/限流），未与本地比较语言".to_string());
         }
     }
     if local.state == LocalState::Empty {
@@ -1283,7 +1441,15 @@ fn build_compare_row(
         remote_ssh_url: remote.and_then(|r| r.ssh_url.clone()),
         is_private: remote.map(|r| r.is_private),
         local_state: local.state,
-        remote_state: remote.map(|r| if r.is_empty { "empty" } else { "ok" }),
+        remote_state: remote.map(|r| {
+            if r.is_empty {
+                "empty"
+            } else if !r.languages_complete {
+                "incomplete"
+            } else {
+                "ok"
+            }
+        }),
         local_branch: local.branch.clone(),
         remote_default_branch: remote.and_then(|r| r.default_branch.clone()),
         branch_state,
@@ -1347,7 +1513,7 @@ fn compare_filter_ctx<'a>(
 }
 
 fn run_compare(opts: &Options, owner: &str) -> Result<(), String> {
-    let fetched = fetch_owner(owner)?;
+    let fetched = fetch_owner(owner, opts.anonymous)?;
     reset_skipped_dirs();
     let paths = discover_in_roots(&opts.roots);
     let skipped = skipped_dirs();
@@ -1452,12 +1618,20 @@ fn run_compare(opts: &Options, owner: &str) -> Result<(), String> {
         owner: fetched.owner.clone(),
         owner_type: fetched.owner_type.clone(),
         token_source: fetched.token_source,
+        api: fetched.api,
+        anonymous: fetched.anonymous,
+        public_only: fetched.public_only,
         roots: opts.roots.clone(),
         skipped_dirs: skipped,
         fetched_repos: fetched.repos.len(),
         filtered_local_repos: rows.len(),
         filter: opts.filter.raw().to_vec(),
         summary_only: opts.summary,
+        partial: fetched.partial,
+        list_complete: fetched.list_complete,
+        incomplete_repos: fetched.incomplete_repos,
+        unfinished_repos: fetched.unfinished_repos.clone(),
+        cache: fetched.cache.clone(),
         rate_limit: fetched.rate_limit.clone(),
         warnings: fetched.warnings.clone(),
         summary,
@@ -1471,8 +1645,11 @@ fn run_compare(opts: &Options, owner: &str) -> Result<(), String> {
         } else {
             remote_only.clone()
         },
-        limitations: COMPARE_LIMITATIONS.iter().map(|s| s.to_string()).collect(),
+        limitations: compare_limitations(&fetched),
     };
+    if let Some(note) = partial_notice(&fetched) {
+        eprintln!("提示：{note}");
+    }
     let json =
         serde_json::to_string_pretty(&report).map_err(|e| format!("JSON 序列化失败：{e}"))?;
     let csv = if opts.summary {
@@ -1621,9 +1798,23 @@ fn bool_text(v: Option<bool>) -> &'static str {
 
 fn print_compare_table(report: &LanguagesCompareReport) {
     println!(
-        "本地与 GitHub 远端语言/同步对比（owner：{}，类型：{}，凭据来源：{}）",
-        report.owner, report.owner_type, report.token_source
+        "本地与 GitHub 远端语言/同步对比（owner：{}，类型：{}，接口：{}，凭据来源：{}）",
+        report.owner,
+        report.owner_type,
+        api_label(report.api, report.anonymous),
+        report.token_source
     );
+    if report.partial {
+        println!(
+            "结果状态：部分结果（未完成仓库 {} 个；仓库列表{}）",
+            report.incomplete_repos,
+            if report.list_complete {
+                "完整"
+            } else {
+                "未完整"
+            }
+        );
+    }
     println!(
         "本地扫描：筛选后 {} 个仓库，跳过目录 {} 个；GitHub 可访问远端 {} 个，远端未克隆 {} 个",
         report.filtered_local_repos,
@@ -1720,15 +1911,22 @@ fn render_compare_markdown(
     let mut out = String::new();
     out.push_str("# git-repo-scanner languages --compare 报告\n\n");
     out.push_str(&format!(
-        "- 版本：`{}`\n- owner：`{}`（{}）\n- 凭据来源：`{}`\n- 扫描目录：{}\n- 本地仓库（筛选后）：{}；GitHub 可访问远端：{}；远端未克隆：{}\n- 汇总：匹配 {} / 未匹配 {}；同步 synced {} / ahead {} / behind {} / diverged {} / unknown {}；修改 clean {} / dirty {} / unknown {}\n- 过滤：{}\n\n",
+        "- 版本：`{}`\n- owner：`{}`（{}）\n- 接口：{}（匿名：{}，仅公开：{}）\n- 凭据来源：`{}`\n- 扫描目录：{}\n- 本地仓库（筛选后）：{}；GitHub {}远端：{}；远端未克隆：{}\n- 结果状态：{}（未完成仓库 {} 个；仓库列表{}）\n- 汇总：匹配 {} / 未匹配 {}；同步 synced {} / ahead {} / behind {} / diverged {} / unknown {}；修改 clean {} / dirty {} / unknown {}\n- 过滤：{}\n\n",
         report.version,
         report.owner,
         report.owner_type,
+        api_label(report.api, report.anonymous),
+        report.anonymous,
+        report.public_only,
         report.token_source,
         report.roots.join("  "),
         report.filtered_local_repos,
+        if report.public_only { "公开" } else { "可访问" },
         report.fetched_repos,
         report.summary.remote_only,
+        if report.partial { "部分结果" } else { "完整" },
+        report.incomplete_repos,
+        if report.list_complete { "完整" } else { "未完整" },
         report.summary.matched,
         report.summary.unmatched,
         report.summary.sync.synced,
@@ -1741,6 +1939,19 @@ fn render_compare_markdown(
         report.summary.dirty.unknown,
         if report.filter.is_empty() { "无".to_string() } else { report.filter.join("  ") }
     ));
+    if !report.unfinished_repos.is_empty() {
+        out.push_str(&format!(
+            "- 未完成仓库：{}\n",
+            report.unfinished_repos.join("、")
+        ));
+    }
+    if let Some(cache) = &report.cache {
+        out.push_str(&format!(
+            "- 匿名缓存：命中 {}，续查仓库 {} 个，仓库列表续查 {}，本次已保存 {}\n",
+            cache.hit, cache.resumed_repos, cache.resumed_repo_list, cache.saved
+        ));
+    }
+    out.push('\n');
     if !report.summary_only {
         out.push_str("## 本地仓库对比明细\n\n| 本地路径 | 远端仓库 | 本地分支 / 远端默认分支 | 同步 | 修改 | 本地主语言 / 远端主语言 | 语言集合一致 | 字节(本地/远端) |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n");
         for r in rows {

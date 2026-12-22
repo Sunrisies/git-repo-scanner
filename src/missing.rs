@@ -4,7 +4,7 @@
 use crate::app::{write_json_file, write_text_file};
 use crate::cli::{CommandKind, Options, OutputFormat};
 use crate::filter::context_for_remote;
-use crate::github::{GitHubRepo, RateLimit, fetch_owner};
+use crate::github::{CacheInfo, GitHubRepo, OwnerFetch, RateLimit, fetch_owner};
 use crate::output::{format_bytes, md_cell, print_grid, visibility_label};
 use crate::remote::normalize_addr;
 use crate::scan::{discover_in_roots, read_repo_info, reset_skipped_dirs, skipped_dirs};
@@ -68,12 +68,20 @@ struct MissingReport {
     owner: String,
     owner_type: String,
     token_source: &'static str,
+    api: &'static str,
+    anonymous: bool,
+    public_only: bool,
     roots: Vec<String>,
     skipped_dirs: usize,
     fetched_repos: usize,
     scope_repos: usize,
     filter: Vec<String>,
     summary_only: bool,
+    partial: bool,
+    list_complete: bool,
+    incomplete_repos: usize,
+    unfinished_repos: Vec<String>,
+    cache: Option<CacheInfo>,
     rate_limit: Option<RateLimit>,
     warnings: Vec<String>,
     summary: MissingSummary,
@@ -83,20 +91,54 @@ struct MissingReport {
     limitations: Vec<String>,
 }
 
-const MISSING_LIMITATIONS: [&str; 5] = [
-    "扫描范围 = 指定 owner 下当前凭据可访问的全部公开/私有仓库（再应用 --filter）；本地扫描根目录仅用于匹配哪些仓库已克隆。",
-    "匹配使用规范化完整远端地址（github.com/<owner>/<repo>，忽略协议、凭据、大小写与尾部 .git）；同一远端的多份本地副本全部保留在 copies 中，不合并、不丢弃。",
-    "本地仓库若 remote 指向其他 host/owner、没有 remote 或 .git 异常，归入 other_local_repos（不代表对应 GitHub 仓库未克隆）。",
-    "只读：不自动 clone、不 fetch、不修改本地仓库；不上传源码或凭据，输出中的 remote 地址均已脱敏。",
-    "未检查本地工作区改动（dirty 过滤不适用）；远端仓库信息以查询时为准，空仓库与私有仓库处理同 languages --github。",
-];
+fn api_label(api: &str, anonymous: bool) -> &'static str {
+    match (api, anonymous) {
+        ("rest", true) => "REST 匿名公开",
+        ("rest", false) => "REST",
+        (_, true) => "匿名",
+        _ => "GraphQL 已认证",
+    }
+}
+
+fn missing_limitations(fetched: &OwnerFetch) -> Vec<String> {
+    let mut out = vec![
+        if fetched.anonymous {
+            "扫描范围 = 指定 owner 下的公开仓库（匿名 REST，不读取/不发送凭据、不调用 gh；再应用 --filter）；私有仓库不会出现在结果、缓存或报告中。"
+                .to_string()
+        } else {
+            "扫描范围 = 指定 owner 下当前凭据可访问的全部公开/私有仓库（再应用 --filter）；本地扫描根目录仅用于匹配哪些仓库已克隆。"
+                .to_string()
+        },
+        "匹配使用规范化完整远端地址（github.com/<owner>/<repo>，忽略协议、凭据、大小写与尾部 .git）；同一远端的多份本地副本全部保留在 copies 中，不合并、不丢弃。"
+            .to_string(),
+        "本地仓库若 remote 指向其他 host/owner、没有 remote 或 .git 异常，归入 other_local_repos（不代表对应 GitHub 仓库未克隆）。"
+            .to_string(),
+        "只读：不自动 clone、不 fetch、不修改本地仓库；不上传源码或凭据，输出中的 remote 地址均已脱敏。"
+            .to_string(),
+        "未检查本地工作区改动（dirty 过滤不适用）；远端仓库信息以查询时为准，空仓库与私有仓库处理同 languages --github。"
+            .to_string(),
+    ];
+    if fetched.partial {
+        out.push(
+            "远端查询为部分结果：未完成数量见 partial、incomplete_repos 与 unfinished_repos；部分仓库语言数据未完成时 `lang` 过滤可能无法匹配它们。匿名 REST 重跑将从缓存续查并隔离匿名缓存。"
+                .to_string(),
+        );
+    }
+    if fetched.anonymous {
+        out.push(
+            "匿名 REST 配额较低（通常 60 次/小时），限流会给出重置/重试时间；缓存仅保存公开仓库数据且与已认证数据隔离。"
+                .to_string(),
+        );
+    }
+    out
+}
 
 pub(crate) fn run(opts: &Options) -> Result<(), String> {
     let owner = opts
         .github
         .as_deref()
         .ok_or_else(|| "missing 需要指定 --github <owner>".to_string())?;
-    let fetched = fetch_owner(owner)?;
+    let fetched = fetch_owner(owner, opts.anonymous)?;
     reset_skipped_dirs();
     let paths = discover_in_roots(&opts.roots);
     let skipped = skipped_dirs();
@@ -188,12 +230,20 @@ pub(crate) fn run(opts: &Options) -> Result<(), String> {
         owner: fetched.owner.clone(),
         owner_type: fetched.owner_type.clone(),
         token_source: fetched.token_source,
+        api: fetched.api,
+        anonymous: fetched.anonymous,
+        public_only: fetched.public_only,
         roots: opts.roots.clone(),
         skipped_dirs: skipped,
         fetched_repos: fetched.repos.len(),
         scope_repos: scope_total,
         filter: opts.filter.raw().to_vec(),
         summary_only: opts.summary,
+        partial: fetched.partial,
+        list_complete: fetched.list_complete,
+        incomplete_repos: fetched.incomplete_repos,
+        unfinished_repos: fetched.unfinished_repos.clone(),
+        cache: fetched.cache.clone(),
         rate_limit: fetched.rate_limit.clone(),
         warnings: fetched.warnings.clone(),
         summary,
@@ -212,8 +262,20 @@ pub(crate) fn run(opts: &Options) -> Result<(), String> {
         } else {
             other_local.clone()
         },
-        limitations: MISSING_LIMITATIONS.iter().map(|s| s.to_string()).collect(),
+        limitations: missing_limitations(&fetched),
     };
+    if fetched.partial {
+        eprintln!(
+            "提示：部分结果：未完成仓库语言查询 {} 个（仓库列表{}；共 {} 个仓库）",
+            fetched.incomplete_repos,
+            if fetched.list_complete {
+                "完整"
+            } else {
+                "未完整"
+            },
+            fetched.repos.len()
+        );
+    }
 
     let json =
         serde_json::to_string_pretty(&report).map_err(|e| format!("JSON 序列化失败：{e}"))?;
@@ -342,9 +404,32 @@ fn remote_row(
 
 fn print_table(report: &MissingReport) {
     println!(
-        "GitHub 未克隆识别（owner：{}，类型：{}，凭据来源：{}）",
-        report.owner, report.owner_type, report.token_source
+        "GitHub 未克隆识别（owner：{}，类型：{}，接口：{}，凭据来源：{}）",
+        report.owner,
+        report.owner_type,
+        api_label(report.api, report.anonymous),
+        report.token_source
     );
+    if report.partial {
+        println!(
+            "结果状态：部分结果（未完成仓库 {} 个；仓库列表{}）",
+            report.incomplete_repos,
+            if report.list_complete {
+                "完整"
+            } else {
+                "未完整"
+            }
+        );
+        if !report.unfinished_repos.is_empty() {
+            println!("未完成仓库：{}", report.unfinished_repos.join("、"));
+        }
+    }
+    if let Some(cache) = &report.cache {
+        println!(
+            "匿名缓存：命中 {}，续查仓库 {} 个，仓库列表续查 {}，本次已保存 {}",
+            cache.hit, cache.resumed_repos, cache.resumed_repo_list, cache.saved
+        );
+    }
     println!("本地扫描目录：{}", report.roots.join("  "));
     if report.skipped_dirs > 0 {
         println!(
@@ -466,12 +551,19 @@ fn render_markdown(
     let mut out = String::new();
     out.push_str("# git-repo-scanner missing 报告\n\n");
     out.push_str(&format!(
-        "- 版本：`{}`\n- owner：`{}`（{}）\n- 凭据来源：`{}`\n- 本地扫描目录：{}\n- 范围：可访问 {} 个，筛选后 {} 个；已克隆远端 {} 个（副本共 {} 个，多副本远端 {} 个）；未克隆 {} 个（public {} / private {}）\n- 其他本地仓库（未匹配）：{} 个\n- 过滤：{}\n\n",
+        "- 版本：`{}`\n- owner：`{}`（{}）\n- 接口：{}（匿名：{}，仅公开：{}）\n- 凭据来源：`{}`\n- 本地扫描目录：{}\n- 结果状态：{}（未完成仓库 {} 个；仓库列表{}）\n- 范围：{} {} 个，筛选后 {} 个；已克隆远端 {} 个（副本共 {} 个，多副本远端 {} 个）；未克隆 {} 个（public {} / private {}）\n- 其他本地仓库（未匹配）：{} 个\n- 过滤：{}\n\n",
         report.version,
         report.owner,
         report.owner_type,
+        api_label(report.api, report.anonymous),
+        report.anonymous,
+        report.public_only,
         report.token_source,
         report.roots.join("  "),
+        if report.partial { "部分结果" } else { "完整" },
+        report.incomplete_repos,
+        if report.list_complete { "完整" } else { "未完整" },
+        if report.public_only { "公开仓库" } else { "可访问仓库" },
         report.summary.remote_total,
         report.summary.scope_total,
         report.summary.cloned_remotes,
@@ -483,6 +575,19 @@ fn render_markdown(
         report.summary.other_local_repos,
         if report.filter.is_empty() { "无".to_string() } else { report.filter.join("  ") }
     ));
+    if !report.unfinished_repos.is_empty() {
+        out.push_str(&format!(
+            "- 未完成仓库：{}\n",
+            report.unfinished_repos.join("、")
+        ));
+    }
+    if let Some(cache) = &report.cache {
+        out.push_str(&format!(
+            "- 匿名缓存：命中 {}，续查仓库 {} 个，仓库列表续查 {}，本次已保存 {}\n",
+            cache.hit, cache.resumed_repos, cache.resumed_repo_list, cache.saved
+        ));
+    }
+    out.push('\n');
     if !report.summary_only {
         out.push_str("## 未克隆仓库\n\n");
         if missing.is_empty() {
@@ -582,6 +687,7 @@ mod tests {
             total_bytes: 100,
             top_language: Some("Rust".into()),
             languages: vec![],
+            languages_complete: true,
         };
         let row = remote_row("missing", &repo, "github.com/sunrisies/demo", 0, "");
         assert_eq!(row[0], "missing");

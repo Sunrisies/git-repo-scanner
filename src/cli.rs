@@ -59,6 +59,7 @@ pub(crate) struct Options {
     pub(crate) github: Option<String>,
     pub(crate) languages_local: bool,
     pub(crate) languages_compare: bool,
+    pub(crate) anonymous: bool,
     pub(crate) summary: bool,
     pub(crate) filter: Filter,
     pub(crate) csv_path: Option<String>,
@@ -97,6 +98,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         github: None,
         languages_local: false,
         languages_compare: false,
+        anonymous: false,
         summary: false,
         filter: Filter::default(),
         csv_path: None,
@@ -149,6 +151,10 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             }
             "--compare" => {
                 opts.languages_compare = true;
+                i += 1;
+            }
+            "--anonymous" => {
+                opts.anonymous = true;
                 i += 1;
             }
             "--summary" => {
@@ -285,6 +291,16 @@ fn validate_options(opts: &Options) -> Result<(), String> {
     if opts.languages_compare && opts.command != CommandKind::Languages {
         return Err("--compare 仅用于 languages 命令（试试 --help）".into());
     }
+    if opts.anonymous {
+        if !new_commands {
+            return Err("--anonymous 仅用于 languages / missing 命令（试试 --help）".into());
+        }
+        if opts.command == CommandKind::Languages && opts.languages_local {
+            return Err(
+                "--anonymous 仅用于 GitHub 查询，不能与 --local 同时使用（试试 --help）".into(),
+            );
+        }
+    }
     if (opts.summary || opts.csv_path.is_some() || !opts.filter.is_empty()) && !new_commands {
         return Err(
             "--summary / --filter / --csv 仅支持 languages / missing 命令（试试 --help）".into(),
@@ -411,16 +427,16 @@ pub(crate) fn print_help() {
         "  git-repo-scanner size [选项] [根目录]...         统计磁盘占用、去重共享/硬链接与可释放估算"
     );
     println!(
-        "  git-repo-scanner languages --github <owner>      GitHub GraphQL 获取 owner 全部可访问仓库的语言字节/占比（只读、不克隆）"
+        "  git-repo-scanner languages --github <owner> [--anonymous]  获取 owner 仓库的语言字节/占比（已认证 GraphQL；无凭据/--anonymous 用匿名 REST 公开查询；只读、不克隆）"
     );
     println!(
         "  git-repo-scanner languages --local [根目录]...   离线本地逐仓库按 HEAD 文件扩展名统计语言（注明口径差异）"
     );
     println!(
-        "  git-repo-scanner languages --compare --github <owner> [根目录]...  本地与远端语言/分支/同步/修改状态对比"
+        "  git-repo-scanner languages --compare --github <owner> [--anonymous] [根目录]...  本地与远端语言/分支/同步/修改状态对比"
     );
     println!(
-        "  git-repo-scanner missing --github <owner> [根目录]...  识别 owner 范围内尚未在本地克隆的仓库（保留多副本）"
+        "  git-repo-scanner missing --github <owner> [--anonymous] [根目录]...  识别 owner 范围内尚未在本地克隆的仓库（保留多副本）"
     );
     println!("  git-repo-scanner --find <地址> [扫描目录]...     查询某仓库在本地有哪些副本\n");
     println!("通用选项：");
@@ -438,7 +454,10 @@ pub(crate) fn print_help() {
     println!("  --group-by <remote|name> 扫描分组：remote（默认同源）或 name（同名）");
     println!("  --find <地址>         按同源地址宽松匹配本地副本（凭据/协议/大小写/.git 忽略）");
     println!(
-        "  --github <owner>      GitHub 用户名或组织名（languages / missing 使用；只读 GraphQL）"
+        "  --github <owner>      GitHub 用户名或组织名（languages / missing 使用；只读 API 查询）"
+    );
+    println!(
+        "  --anonymous           强制匿名 REST 公开仓库查询：不读取/不发送任何凭据、不调用 gh（仅公开仓库）"
     );
     println!("  --local               languages：离线本地逐仓库统计（按扩展名映射，非 Linguist）");
     println!("  --compare             languages：本地与 GitHub 远端匹配对比（需配合 --github）");
@@ -472,9 +491,14 @@ pub(crate) fn print_help() {
     println!("环境变量：");
     println!("  SEARCH_ROOT     默认扫描根目录（优先级高于当前目录）");
     println!(
-        "  GITHUB_TOKEN    GitHub 只读 token（优先；用于 languages --github/--compare、missing）"
+        "  GITHUB_TOKEN    GitHub 只读 token（优先；有凭据时 languages --github/--compare、missing 使用已认证 GraphQL，可访问私有仓库）"
     );
-    println!("  GH_TOKEN        同上（备用；均未设置时尝试 gh auth token）\n");
+    println!(
+        "  GH_TOKEN        同上（备用；环境变量均未设置时尝试 gh auth token；都没有则自动匿名 REST 公开查询）"
+    );
+    println!(
+        "  GIT_REPO_SCANNER_CACHE_DIR  匿名 REST 缓存目录（默认用户缓存目录；匿名缓存与认证数据隔离，仅存公开仓库数据）\n"
+    );
     println!("示例：");
     println!("  git-repo-scanner .");
     println!("  git-repo-scanner --dirty --format json --group-by name .");
@@ -486,6 +510,9 @@ pub(crate) fn print_help() {
     println!(
         "  git-repo-scanner languages --github Sunrisies --filter lang=rust --format csv --csv langs.csv"
     );
+    println!(
+        "  git-repo-scanner languages --github octocat --anonymous --summary   # 无凭据/不发送凭据的公开查询"
+    );
     println!("  git-repo-scanner languages --local --report local-langs.md .");
     println!("  git-repo-scanner languages --compare --github Sunrisies --format json ~/project");
     println!(
@@ -494,6 +521,9 @@ pub(crate) fn print_help() {
     println!("状态符号：{}\n", status_legend());
     println!(
         "注意：除 languages --github/--compare、missing 只读调用 GitHub API 外，其余命令默认离线；所有命令只读、不自动 fetch/clone/清理。"
+    );
+    println!(
+        "      GitHub 查询：有凭据时用已认证 GraphQL（无效凭据会明确报错，不回退匿名）；无凭据自动匿名 REST 公开查询，--anonymous 强制不读取/不发送凭据且不调用 gh；限流会给出重置/重试时间，匿名查询保留部分结果并缓存续查（匿名缓存隔离，不泄露私库数据）。"
     );
     println!(
         "      remote 地址与 GitHub 错误信息中的凭据自动脱敏为 ***，不上传本地源码或私有数据。"
@@ -583,12 +613,26 @@ mod tests {
         let ParseOutcome::Run(opts3) = parse_args(&[
             "missing".to_string(),
             "--github=Sunrisies".to_string(),
+            "--anonymous".to_string(),
             ".".to_string(),
         ])
         .unwrap() else {
             panic!("expected run options");
         };
         assert_eq!(opts3.command, CommandKind::Missing);
+        assert!(opts3.anonymous);
+
+        let ParseOutcome::Run(opts4) = parse_args(&[
+            "languages".to_string(),
+            "--github".to_string(),
+            "octocat".to_string(),
+            "--anonymous".to_string(),
+        ])
+        .unwrap() else {
+            panic!("expected run options");
+        };
+        assert!(opts4.anonymous);
+        assert!(!opts4.needs_roots());
     }
 
     #[test]
@@ -646,6 +690,16 @@ mod tests {
             parse_args(&[
                 "compare".to_string(),
                 "--local".to_string(),
+                ".".to_string()
+            ])
+            .is_err()
+        );
+        assert!(parse_args(&["--anonymous".to_string(), ".".to_string()]).is_err());
+        assert!(
+            parse_args(&[
+                "languages".to_string(),
+                "--local".to_string(),
+                "--anonymous".to_string(),
                 ".".to_string()
             ])
             .is_err()

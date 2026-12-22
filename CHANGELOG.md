@@ -2,6 +2,30 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## [1.2.0] - 2026-12-22
+
+### 新增
+
+- 新增 GitHub REST 匿名公开仓库查询（`languages --github/--compare`、`missing`）：
+  - **无凭据自动匿名**：未检测到 `GITHUB_TOKEN`/`GH_TOKEN` 且本机无可用 `gh` 凭据时，自动使用 GitHub REST 匿名公开接口（`/users/{owner}/repos` 或 `/orgs/{owner}/repos` 分页 + 每仓库 `/repos/{owner}/{repo}/languages`），不依赖 `gh`，不克隆仓库；
+  - **`--anonymous` 强制匿名**：完全跳过凭据解析——不读取 `GITHUB_TOKEN`/`GH_TOKEN`、不执行 `gh auth token`、请求不携带 `Authorization` 头；即使环境中有 token 或 `gh` 已登录也只查询公开仓库；
+  - **保留已认证 GraphQL，不掩盖失效凭据**：有凭据时仍使用已认证 GraphQL（保留私有仓库访问与语言分页）；凭据无效/过期（如 401）时明确报错认证失败，绝不静默回退匿名查询；
+  - **用户/组织分页与全语言分布**：自动翻页（`Link: rel="next"`/每页 100），逐仓库拉取全部语言→字节映射并按字节降序计算百分比（`languages` 保留全部语言，`top_language` 仅作标注，不用主语言代替分布；`--filter lang=` 可匹配任意非主语言）；支持空仓（`size==0` + languages 为空确认 `is_empty=true`，`languages=[]`）；
+  - **summary / filter / 导出**：匿名 REST 模式与已认证 GraphQL 共享 `--summary`、`--filter`、表格/脱敏 JSON/CSV/Markdown 导出；`compare` 与 `missing` 在匿名模式下只覆盖公开仓库（`public_only=true`，私有仓库不出现在结果、缓存或报告中）。
+- 限流、部分结果与缓存续查：
+  - 主配额耗尽报错并给出 UTC 重置时间与距重置约多少秒（REST 同时给出 `Retry-After`），不空转重试；次级限流 `retry-after ≤ 5s` 自动重试，否则报错并给出建议等待秒数；5xx/网络错误最多重试 3 次；错误信息统一脱敏；
+  - 仓库列表或逐仓库语言查询中途限流/失败时保留已获取结果，报告明确 `partial`、`list_complete`、`incomplete_repos`、`unfinished_repos`、`warnings`，未完成语言数据的仓库 `languages_complete=false`（不会伪装为空仓库）；`compare` 不会对未完成语言数据的远端给出语言集合/差异结论（保持 `unknown`）；
+  - 匿名缓存续查：进度写入独立命名空间 `rest-anonymous/<owner>.json`（默认保留 24 小时，可用 `GIT_REPO_SCANNER_CACHE_DIR` 指定目录），重跑同一 owner 只续查未完成分页/仓库语言，并输出 `cache.hit`/`resumed_repos`/`resumed_repo_list`/`saved`；
+  - 匿名缓存隔离与私库保护：匿名缓存只写公开仓库数据、不存 token；若缓存被篡改包含 `is_private=true` 会拒绝并丢弃；已认证数据使用不同命名空间，匿名流程不读取；已认证 GraphQL 结果不缓存。
+- 新增 `--anonymous` CLI 选项与中文帮助/示例说明（`languages` / `missing` 的 `--github` 查询）。
+- 新增 `tests/v3.rs` 端到端测试（本机 Mock REST/GraphQL 服务）：覆盖无凭据自动匿名（PATH 中无 `gh`）、`--anonymous` 强制不读不发凭据且不调用 `gh`、用户/组织分页、每仓库全部语言字节比例与空仓、summary/filter/CSV/JSON/Markdown 导出、限流报错与重置时间、Retry-After 重试/不等待、限流部分结果与缓存续查、匿名缓存隔离/拒绝私库缓存、compare/missing 公开范围、已认证 GraphQL 回归与无效凭据不回退匿名。
+
+### 改进
+
+- 版本提升至 `1.2.0`；`languages --github`/`--compare`/`missing` 报告新增 `api`、`anonymous`、`public_only`、`partial`、`list_complete`、`incomplete_repos`、`unfinished_repos`、`cache` 等字段，仓库新增 `languages_complete`。
+- README 补充中文文档：认证与接口选择（GraphQL/匿名 REST/`--anonymous`）、无效凭据处理、用户/组织分页、全语言分布口径、空仓判定、限流与重试时间、部分结果与缓存续查、匿名缓存隔离与私库保护、compare/missing 公开范围与限制。
+- 所有既有命令与已认证 GraphQL 行为保持兼容（`--filter`/`--summary`/导出/脱敏不变）。
+
 ## [1.1.0] - 2026-12-21
 
 ### 新增

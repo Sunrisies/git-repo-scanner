@@ -1,4 +1,10 @@
-## 当前任务（已完成）
+## 当前任务（v1.2.0 进行中）
+用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.2.0：已从最新 main 建独立分支 `feat/v1.2.0-anonymous-rest`，实现 GitHub 匿名 REST 公开仓库查询（无凭据自动匿名、`--anonymous` 强制不读不发凭据且不调用 gh、保留已认证 GraphQL 且无效凭据不回退、用户/组织分页、每仓库全部语言字节比例、空仓、summary/filter/导出、compare/missing 公开范围、限流/Retry-After/部分结果、匿名缓存续查与隔离）、中文帮助/README/CHANGELOG、版本 1.2.0、新增 tests/v3.rs（8 个集成测试）与单元测试。
+- 本地验证：`cargo fmt --check`、`cargo clippy --locked --all-targets --all-features -- -D warnings`、`cargo test --locked --all-targets`（34 单元 + 28 集成）全绿。
+- 真实公开账号验证（`env -i` 无 token、PATH 仅空目录无 gh、临时匿名缓存）：`languages --github octocat` 匿名 REST 获取 8 个公开仓库/5 种语言（`partial=false`，无 Authorization）；`missing --github octocat --anonymous` 8 未克隆公开、0 私有；`compare --github octocat --anonymous` 8 个公开远端未克隆；均无需克隆。
+- 待办：提交并推送分支 → 用 gh 开 PR → 修复 CI 至全绿 → 合入 main → 跟进自动发布 → 核验 v1.2.0 四平台资产/校验和/Homebrew/正式包匿名运行/不重复发布 → 写回最终 STATE。
+
+## v1.1.0 历史任务（已完成）
 用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.1.0：已从 main 开独立分支 `feat/v1.1.0-languages-github` 完成 languages/missing 功能、测试与中文文档；经 PR #4 合并 main，由既有 Actions 自动发布 v1.1.0，并完成资产/校验和/Homebrew/下载运行核验。
 
 ## 已完成与验证结果
