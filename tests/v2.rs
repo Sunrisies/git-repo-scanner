@@ -568,6 +568,11 @@ fn languages_github_paginates_aggregates_filters_and_exports_without_leaking_tok
     assert_eq!(requests.len(), 3);
     for req in &requests {
         assert_eq!(req.authorization, format!("Bearer {TEST_TOKEN}"));
+        if req.query.contains("fragment RepoFields") {
+            // 查询任意 owner 的仓库时不得使用相对 viewer 的 affiliations 过滤
+            assert!(req.query.contains("ownerAffiliations: [OWNER]"));
+            assert!(!req.query.contains(" affiliations: [OWNER]"));
+        }
     }
     assert_eq!(requests[0].variables["cursor"], Value::Null);
     assert_eq!(requests[1].variables["cursor"], "lang-1");

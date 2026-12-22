@@ -1,3 +1,6 @@
+## 当前任务（v1.2.1 进行中）
+修复已认证 GraphQL 查询其他用户时 `languages --github` / `missing --github` 恒返回 0 仓库的问题：`User.repositories` 的 `affiliations: [OWNER]` 相对认证 viewer 过滤，改为仅 `ownerAffiliations: [OWNER]`（被查看 owner 自有仓库）。分支 `fix/v1.2.1-owner-repositories`；已通过 fmt/clippy/全部测试（35 单元 + 28 集成 = 63）与真实只读验证（jonathanmuller 6 仓库与 REST 一致、Sunrisies 167 含 8 私有/2 页、sindresorhus 1149 仓库/12 页、octokit 组织 71、匿名 REST 6）；待 PR/CI 合并 main、自动发布 v1.2.1 与核验。
+
 ## 当前任务（v1.2.0 已完成）
 用户明确授权开发、合并 main 并正式发布 Sunrisies/git-repo-scanner v1.2.0：已从 main 建独立分支 `feat/v1.2.0-anonymous-rest` 完成 GitHub REST 匿名公开仓库查询、限流部分结果与匿名缓存续查、文档/版本/测试；经 PR #5 合并 main，由既有 Actions 自动发布 v1.2.0，并完成资产/校验和/Homebrew/正式包匿名运行核验。
 
