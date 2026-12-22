@@ -367,7 +367,7 @@ query($login: String!, $cursor: String) {
     __typename
     login
     ... on User {
-      repositories(first: 100, after: $cursor, affiliations: [OWNER], ownerAffiliations: [OWNER], orderBy: {field: NAME, direction: ASC}) {
+      repositories(first: 100, after: $cursor, ownerAffiliations: [OWNER], orderBy: {field: NAME, direction: ASC}) {
         totalCount
         pageInfo { hasNextPage endCursor }
         nodes { ...RepoFields }
@@ -1738,6 +1738,14 @@ pub(crate) fn format_epoch_utc(epoch: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_query_filters_by_viewed_owner_not_viewer_affiliation() {
+        // 回归：`affiliations` 是相对当前认证 viewer 的过滤，会让查询其他用户时结果恒为 0；
+        // 必须只用 `ownerAffiliations: [OWNER]` 过滤“被查看 owner 自己拥有的仓库”。
+        assert!(OWNER_REPOS_QUERY.contains("ownerAffiliations: [OWNER]"));
+        assert!(!OWNER_REPOS_QUERY.contains(" affiliations: [OWNER]"));
+    }
 
     #[test]
     fn redaction_masks_tokens_and_bearer_values() {

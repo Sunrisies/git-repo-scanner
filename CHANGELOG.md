@@ -2,6 +2,13 @@
 
 本项目的所有重要变更记录在此文件中。
 
+## [1.2.1] - 2026-12-22
+
+### 修复
+
+- 修复已认证 GraphQL 查询 `languages --github <owner>` / `missing --github <owner>` 查询**其他用户**时恒返回 0 个仓库的问题：`User.repositories` 的 `affiliations: [OWNER]` 是相对当前认证 viewer 的过滤（只保留 viewer 自己拥有的仓库），会导致查看任意其他用户/非本人 owner 时列表为空。现仅保留 `ownerAffiliations: [OWNER]`，按“被查询 owner 自己拥有的仓库”过滤，同时保留查询本人时的私有仓库与全部分页能力。
+- 增加回归断言（单元测试 + Mock GraphQL 请求检查），防止再次引入 viewer 相对过滤。
+
 ## [1.2.0] - 2026-12-22
 
 ### 新增

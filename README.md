@@ -2,7 +2,7 @@
 
 只读扫描、对比、体检、统计本地 Git 仓库，支持 macOS / Linux / Windows。默认离线、不修改被扫描仓库、不自动 fetch；所有 remote 地址中的凭据自动脱敏。
 
-版本：`1.2.0`
+版本：`1.2.1`
 
 ## 功能一览
 
@@ -56,7 +56,7 @@ brew install sunrisies/git-repo-scanner-local/git-repo-scanner
 brew upgrade sunrisies/git-repo-scanner-local/git-repo-scanner
 ```
 
-> 主分支（`main`，迁移期兼容 `master`）版本提升且 CI 成功后，Release workflow 会自动打标签、构建四平台产物、校验、发布 Release，并运行 `scripts/update-formula.sh` 把最新版本/URL/SHA256 提交回当前默认分支的 `Formula/git-repo-scanner.rb`（只推当前默认分支，绝不推回旧分支）；升级前先 `git pull` 或 `brew update`。公式指向最新已同步的发布版本，`v1.2.0` 发布后即可升级到 1.2.0。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
+> 主分支（`main`，迁移期兼容 `master`）版本提升且 CI 成功后，Release workflow 会自动打标签、构建四平台产物、校验、发布 Release，并运行 `scripts/update-formula.sh` 把最新版本/URL/SHA256 提交回当前默认分支的 `Formula/git-repo-scanner.rb`（只推当前默认分支，绝不推回旧分支）；升级前先 `git pull` 或 `brew update`。公式指向最新已同步的发布版本，`v1.2.1` 发布后即可升级到 1.2.1。Homebrew 7+ 若提示 `Untrusted` / `Not trusted tap`，执行一次 `brew trust --tap sunrisies/git-repo-scanner` 即可。
 
 ### 方式二：下载预编译包（推荐通用）
 
@@ -73,22 +73,22 @@ brew upgrade sunrisies/git-repo-scanner-local/git-repo-scanner
 
 ```bash
 # Linux：校验、解压、安装
-sha256sum -c git-repo-scanner-v1.2.0-linux-x86_64.tar.gz.sha256
-tar -xzf git-repo-scanner-v1.2.0-linux-x86_64.tar.gz
-sudo install -m 755 git-repo-scanner-v1.2.0-linux-x86_64/git-repo-scanner /usr/local/bin/
+sha256sum -c git-repo-scanner-v1.2.1-linux-x86_64.tar.gz.sha256
+tar -xzf git-repo-scanner-v1.2.1-linux-x86_64.tar.gz
+sudo install -m 755 git-repo-scanner-v1.2.1-linux-x86_64/git-repo-scanner /usr/local/bin/
 
 # macOS：校验、解压、安装
-shasum -a 256 -c git-repo-scanner-v1.2.0-macos-aarch64.tar.gz.sha256
-tar -xzf git-repo-scanner-v1.2.0-macos-aarch64.tar.gz
-sudo install -m 755 git-repo-scanner-v1.2.0-macos-aarch64/git-repo-scanner /usr/local/bin/
+shasum -a 256 -c git-repo-scanner-v1.2.1-macos-aarch64.tar.gz.sha256
+tar -xzf git-repo-scanner-v1.2.1-macos-aarch64.tar.gz
+sudo install -m 755 git-repo-scanner-v1.2.1-macos-aarch64/git-repo-scanner /usr/local/bin/
 ```
 
 Windows PowerShell：
 
 ```powershell
-Get-FileHash .\git-repo-scanner-v1.2.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\git-repo-scanner-v1.2.0-windows-x86_64.zip -DestinationPath .
-.\git-repo-scanner-v1.2.0-windows-x86_64\git-repo-scanner.exe --version
+Get-FileHash .\git-repo-scanner-v1.2.1-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\git-repo-scanner-v1.2.1-windows-x86_64.zip -DestinationPath .
+.\git-repo-scanner-v1.2.1-windows-x86_64\git-repo-scanner.exe --version
 ```
 
 ### 方式三：从源码构建
@@ -114,7 +114,7 @@ git-repo-scanner missing --github <owner> [--anonymous] [选项] [根目录]...
 git-repo-scanner --find <git地址> [扫描目录]...
 ```
 
-无参数或 `--help` / `-h` 显示帮助；`--version` / `-V` 显示版本号（`1.2.0`）。
+无参数或 `--help` / `-h` 显示帮助；`--version` / `-V` 显示版本号（`1.2.1`）。
 
 ### 通用参数
 
@@ -364,7 +364,7 @@ ruby -c Formula/git-repo-scanner.rb
 - **Build Release**（`.github/workflows/release.yml`）：
   - **自动发布**：`workflow_run` 监听 `CI` 完成事件（仅默认分支 `main`/`master` 的 `push` 且 CI 成功）。`prepare` 读取 `Cargo.toml` 版本并做幂等/防覆盖检查：若同名 Release 已存在则跳过（防重复发布）；若同名标签已存在且指向其他提交则拒绝覆盖并跳过；否则四平台构建 → `scripts/verify-release-artifacts.sh` 校验 4 个压缩包、`.sha256`、压缩包内容并实际运行 Linux 二进制 `--version`/`--help` → 不存在标签时创建并推送标签（使用 `GITHUB_TOKEN` 推送标签不会触发下游 workflow，因此同一 run 继续完成发布与 Formula 同步）→ 发布 GitHub Release → 动态获取当前默认分支并同步本仓 `Formula/git-repo-scanner.rb`（提交带 `[skip ci]`，防止递归）
   - **手动推送 `v*` 标签**：同样进入校验/构建/发布/Formula 同步流程；已有 Release 跳过，不覆盖已有标签
-  - **手动演练（`workflow_dispatch`）**：只构建并上传四平台 artifacts（不发布 Release、不打标签、不同步 Formula），可填 `version` 输入（如 `v1.2.0`）
+  - **手动演练（`workflow_dispatch`）**：只构建并上传四平台 artifacts（不发布 Release、不打标签、不同步 Formula），可填 `version` 输入（如 `v1.2.1`）
   - 最小权限：workflow 顶层与 prepare/build 任务 `contents: read`，仅 release 任务 `contents: write`；并发组按目标提交串行，避免同一提交重复发布
 
 | 任务 | Runner | Rust target | 压缩包 |
@@ -396,7 +396,7 @@ git tag v1.0.1 && git push origin v1.0.1
 
 **手动演练（不发布）**
 
-在 Actions 页面手动运行 `Build Release` 并填写 `version`（如 `v1.2.0`），只会构建并上传四平台 artifacts，不会打标签/发布/修改 Formula。
+在 Actions 页面手动运行 `Build Release` 并填写 `version`（如 `v1.2.1`），只会构建并上传四平台 artifacts，不会打标签/发布/修改 Formula。
 
 发布后验证：
 
